@@ -163,7 +163,7 @@ def get_cached_review(cache_key: str, max_age_sec: int = 2592000) -> Optional[Di
             ).fetchone()
             if row and (time.time() - row[1] < max_age_sec):
                 data = json.loads(row[0])
-                if data.get("provider") == "DETERMINISTIC_TEMPLATE_FALLBACK":
+                if data.get("provider") in ("DETERMINISTIC_TEMPLATE_FALLBACK", "AUDITMAL ENGINE"):
                     return None
                 data["cached"] = True
                 return data
@@ -1171,20 +1171,16 @@ async def run_tier3_screen(sym: str, company_name: str, total_revenue: Optional[
     if clean_name:
         search_names.append(clean_name)
 
-    kinetic_dod_usd = 0.0
-    dual_use_dod_usd = 0.0
-    if search_names:
-        kinetic_dod_usd, dual_use_dod_usd = await asyncio.gather(
-            _usaspending_query(search_names, KINETIC_PSC_GROUPS),
-            _usaspending_query(search_names, DUAL_USE_PSC_CODES),
-        )
+    async def _zero() -> float:
+        return 0.0
 
-    dod_ratio_pct = round((dual_use_dod_usd / total_revenue) * 100, 3) if (total_revenue and total_revenue > 0 and dual_use_dod_usd > 0) else 0.0
-
-    pac_res, lda_res = await asyncio.gather(
+    kinetic_dod_usd, dual_use_dod_usd, pac_res, lda_res = await asyncio.gather(
+        _usaspending_query(search_names, KINETIC_PSC_GROUPS) if search_names else _zero(),
+        _usaspending_query(search_names, DUAL_USE_PSC_CODES) if search_names else _zero(),
         _check_openfec_pac(clean_name),
         _check_senate_lda(clean_name),
     )
+    dod_ratio_pct = round((dual_use_dod_usd / total_revenue) * 100, 3) if (total_revenue and total_revenue > 0 and dual_use_dod_usd > 0) else 0.0
 
     return {
         "sipri_match": sipri_match,
@@ -1289,16 +1285,30 @@ async def discovery_tab(cap: str = Query("large", pattern="^(large|mid|small)$")
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
+_CHART_MEM_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+
+
 @app.get("/api/stock/{ticker}/chart")
 async def stock_chart(ticker: str, tf: str = Query("1Y", pattern="^(1D|5D|1M|6M|YTD|1Y|5Y)$")):
     sym = ticker.strip().upper()
+    cache_key = f"{sym}:{tf}"
+    ttl = 60.0 if tf in ("1D", "5D") else 300.0
+    cached = _CHART_MEM_CACHE.get(cache_key)
+    if cached and (time.time() - cached[0]) < ttl:
+        return {"ticker": sym, "tf": tf, "bars": cached[1]}
     bars = await _alpaca_chart_bars(sym, tf)
     if not bars:
-        bars = await asyncio.to_thread(_yf_chart_bars, sym, tf)
+        try:
+            bars = await asyncio.wait_for(asyncio.to_thread(_yf_chart_bars, sym, tf), timeout=6.0)
+        except Exception as exc:
+            logger.warning("yfinance chart fallback timed out/failed for %s (%s): %s", sym, tf, exc)
+            bars = []
+    if bars:
+        _CHART_MEM_CACHE[cache_key] = (time.time(), bars)
     return {"ticker": sym, "tf": tf, "bars": bars}
 
 
-async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any]) -> Dict[str, Any]:
+async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any], skip_1y_bars: bool = False) -> Dict[str, Any]:
     """Fill missing quote, 52W range, profile, shares, and 36M avg price via Alpaca + Finnhub."""
     q = dict(quote_data or {})
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -1322,7 +1332,7 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any])
                         "feed": "iex",
                     }),
                 ]
-                need_1y = (not q.get("bars")) or (q.get("fifty_two_week_low") is None)
+                need_1y = (not skip_1y_bars) and ((not q.get("bars")) or (q.get("fifty_two_week_low") is None))
                 if need_1y:
                     reqs.append(client.get(bars_url, params={
                         "timeframe": "1Day",
@@ -1470,10 +1480,11 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any])
 
 
 @app.get("/api/stock/{ticker}")
-async def audit_stock(ticker: str, refresh: bool = Query(False)):
+async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: bool = Query(False)):
     sym = ticker.strip().upper()
 
     # 1. Live Quote & 36M Market Cap (cached 60s in SQLite unless refresh=true)
+    prev_quote_cached = get_cached_quote(sym, ttl_sec=3600) if (refresh and skip_chart) else None
     quote_data = None if refresh else get_cached_quote(sym, ttl_sec=60)
     quote_cached = quote_data is not None
 
@@ -1491,9 +1502,12 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
     has_official_keys = bool((ALPACA_API_KEY and ALPACA_API_SECRET) or FINNHUB_API_KEY)
     yf_called = False
     if not quote_cached or quote_data.get("market_cap_36m") is None:
+        seed_q = dict(quote_data or {})
+        if skip_chart and prev_quote_cached and prev_quote_cached.get("bars"):
+            seed_q["bars"] = prev_quote_cached["bars"]
         if has_official_keys:
             # Official cloud-safe APIs FIRST (Alpaca + Finnhub ~0.4s) so Yahoo Finance never blocks Render
-            quote_data = await _enrich_quote_with_official_apis(sym, quote_data or {})
+            quote_data = await _enrich_quote_with_official_apis(sym, seed_q, skip_1y_bars=skip_chart)
             if quote_data.get("price") is None:
                 yf_called = True
                 try:
@@ -1544,13 +1558,22 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
             est_interest = non_op * 4
 
         cik = tb_row.get("cik") or await tb.resolve_cik_for_ticker(sym)
-        # Whitepaper Hidden Interest Income Rule + ASC 842 Operating Lease Check + Official Shares via SEC EDGAR XBRL
+        # Run SEC EDGAR XBRL + Tier 3 (USAspending/FEC/LDA) concurrently to slash audit latency
         need_xbrl_interest = (est_interest is None or est_interest == 0.0) and ((cash_and_mkt or 0) > 50_000_000)
         need_xbrl_shares = (quote_data.get("shares_outstanding") is None or quote_data.get("market_cap_36m") is None)
+        need_sec = total_revenue is None or total_debt is None or cash_and_mkt is None or need_xbrl_interest or need_xbrl_shares
+        prelim_name = tb_row.get("name") or quote_data.get("company_name") or sym
+
+        async def _empty_dict() -> Dict[str, Any]:
+            return {}
+
+        sec_data, tier3_data = await asyncio.gather(
+            tb.fetch_sec_xbrl_fallback(cik) if need_sec else _empty_dict(),
+            run_tier3_screen(sym, prelim_name, total_revenue),
+        )
+
         operating_leases_excluded = 0.0
-        sec_data: Dict[str, Any] = {}
-        if total_revenue is None or total_debt is None or cash_and_mkt is None or need_xbrl_interest or need_xbrl_shares:
-            sec_data = await tb.fetch_sec_xbrl_fallback(cik)
+        if sec_data:
             if total_revenue is None:
                 total_revenue = sec_data.get("total_revenue")
             if sec_data.get("short_term_debt") is not None or sec_data.get("long_term_debt") is not None:
@@ -1591,6 +1614,10 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
         if est_interest is None:
             est_interest = 0.0
 
+        # Recompute DoD ratio now that SEC EDGAR total_revenue is resolved
+        if total_revenue and total_revenue > 0 and tier3_data.get("dod_awards_usd", 0) > 0:
+            tier3_data["dod_ratio_pct"] = round((tier3_data["dod_awards_usd"] / total_revenue) * 100, 3)
+
         sec_entity = sec_data.get("entity_name")
         if sec_entity and sec_entity.isupper():
             sec_entity = sec_entity.title()
@@ -1599,7 +1626,6 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
         industry_val = tb_row.get("industry") or tb_row.get("sic_description") or quote_data.get("industry")
         desc_val = tb_row.get("description") or quote_data.get("description")
         media_flag = _evaluate_media_content_flag(sym, company_name, sector_val, industry_val, desc_val)
-        tier3_data = await run_tier3_screen(sym, company_name, total_revenue)
         mkt_cap_36m_est = quote_data.get("market_cap_36m") or quote_data.get("market_cap_pit") or tb_row.get("market_cap")
         prohibited_services = _detect_prohibited_services(
             sym=sym,
@@ -1945,34 +1971,44 @@ async def generate_analyst_review(req: ReviewRequest, refresh: bool = Query(Fals
             if m and m not in deprecated_models and m not in model_candidates:
                 model_candidates.append(m)
         for model_name in model_candidates:
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-                async with httpx.AsyncClient(timeout=12.0) as client:
-                    resp = await client.post(
-                        url,
-                        headers={"x-goog-api-key": GEMINI_API_KEY},
-                        json={
-                            "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-                        },
-                    )
-                if resp.status_code == 200:
-                    candidates = resp.json().get("candidates") or []
-                    raw_text = candidates[0]["content"]["parts"][0]["text"].strip()
-                    if raw_text.startswith("```"):
-                        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.S).strip()
-                    result = _parse_ai_review_payload(json.loads(raw_text), req, f"GEMINI ({model_name})")
-                    if result:
-                        save_cached_review(cache_key, result)
-                        return result
-                else:
-                    logger.warning("Gemini model %s returned HTTP %s: %s", model_name, resp.status_code, resp.text[:200])
-            except Exception as exc:
-                logger.warning("Gemini model %s failed (%s); trying next model.", model_name, exc)
+            for attempt in range(2):
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                    async with httpx.AsyncClient(timeout=20.0) as client:
+                        resp = await client.post(
+                            url,
+                            headers={"x-goog-api-key": GEMINI_API_KEY},
+                            json={
+                                "contents": [{"parts": [{"text": prompt}]}],
+                                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+                            },
+                        )
+                    if resp.status_code == 200:
+                        candidates = resp.json().get("candidates") or []
+                        raw_text = candidates[0]["content"]["parts"][0]["text"].strip()
+                        if raw_text.startswith("```"):
+                            raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.S).strip()
+                        m_json = re.search(r"\{.*\}", raw_text, flags=re.S)
+                        parsed_json = json.loads(m_json.group(0) if m_json else raw_text)
+                        result = _parse_ai_review_payload(parsed_json, req, f"GEMINI ({model_name})")
+                        if result:
+                            save_cached_review(cache_key, result)
+                            return result
+                        break
+                    elif resp.status_code in (429, 500, 503) and attempt == 0:
+                        await asyncio.sleep(1.0)
+                        continue
+                    else:
+                        logger.warning("Gemini model %s returned HTTP %s: %s", model_name, resp.status_code, resp.text[:200])
+                        break
+                except Exception as exc:
+                    logger.warning("Gemini model %s attempt %d failed (%s).", model_name, attempt + 1, exc)
+                    if attempt == 0:
+                        await asyncio.sleep(0.8)
 
     if provider_choice == "ollama" or not GEMINI_API_KEY:
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
+            async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(
                     OLLAMA_URL,
                     json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False, "format": "json"},
@@ -1986,7 +2022,7 @@ async def generate_analyst_review(req: ReviewRequest, refresh: bool = Query(Fals
         except Exception as exc:
             logger.info("Ollama unavailable (%s); using deterministic grounded fallback.", exc)
 
-    return _deterministic_review_dict(req)
+    return _deterministic_review_dict(req, provider="AUDITMAL ENGINE")
 
 
 
@@ -2920,24 +2956,32 @@ HTML_PAGE = """<!DOCTYPE html>
         const isIntraday = timeframe === '1D' || timeframe === '5D';
         const map = new Map();
         for (const b of bars) {
-          if (b == null || b.c == null) continue;
+          if (b == null) continue;
+          const closeVal = b.c ?? b.close;
+          const rawTime = b.t ?? b.time;
+          if (closeVal == null || rawTime == null) continue;
           let timeVal;
-          if (isIntraday || String(b.t).includes(':')) {
-            const iso = String(b.t).replace(' ', 'T') + (String(b.t).length === 16 ? ':00Z' : 'Z');
+          let rawLabel = String(rawTime);
+          if (typeof rawTime === 'number' && Number.isFinite(rawTime)) {
+            timeVal = rawTime;
+            rawLabel = new Date(rawTime * 1000).toISOString().slice(0, 16).replace('T', ' ');
+          } else if (isIntraday || rawLabel.includes(':')) {
+            const cleaned = rawLabel.replace(' ', 'T');
+            const iso = cleaned.endsWith('Z') ? cleaned : (cleaned.length === 16 ? `${cleaned}:00Z` : `${cleaned}Z`);
             const ts = Math.floor(Date.parse(iso) / 1000);
             if (!Number.isFinite(ts)) continue;
             timeVal = ts;
           } else {
-            timeVal = String(b.t).slice(0, 10);
+            timeVal = rawLabel.slice(0, 10);
           }
           map.set(timeVal, {
             time: timeVal,
-            rawT: String(b.t),
-            open: Number(b.o ?? b.c),
-            high: Number(b.h ?? b.c),
-            low: Number(b.l ?? b.c),
-            close: Number(b.c),
-            volume: Number(b.v ?? 0)
+            rawT: rawLabel,
+            open: Number(b.o ?? b.open ?? closeVal),
+            high: Number(b.h ?? b.high ?? closeVal),
+            low: Number(b.l ?? b.low ?? closeVal),
+            close: Number(closeVal),
+            volume: Number(b.v ?? b.volume ?? 0)
           });
         }
         return Array.from(map.values()).sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
@@ -3448,6 +3492,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const [searchResults, setSearchResults] = useState([]);
       const [isLoading, setIsLoading] = useState(false);
       const [chartLoading, setChartLoading] = useState(false);
+      const [isReauditing, setIsReauditing] = useState(false);
       const [backendStatus, setBackendStatus] = useState(null);
       const [apiError, setApiError] = useState(null);
       const [analystReviewsCache, setAnalystReviewsCache] = useState({});
@@ -3692,10 +3737,11 @@ HTML_PAGE = """<!DOCTYPE html>
         setApiError(null);
         setSelectedTicker(clean);
         setActiveView('detail');
-        setTimeframe('1Y');
+        if (!forceRefresh) setTimeframe('1Y');
         if (!skipPush) syncUrl('detail', clean, policyMode, false);
-    setProhibitedOpen(false);
+        setProhibitedOpen(false);
         setIsLoading(true);
+        setIsReauditing(Boolean(forceRefresh));
         if (forceRefresh) {
           setAnalystReviewsCache((prev) => {
             const next = { ...prev };
@@ -3704,7 +3750,7 @@ HTML_PAGE = """<!DOCTYPE html>
           });
         }
         try {
-          const url = `${API_BASE_URL}/api/stock/${encodeURIComponent(clean)}${forceRefresh ? '?refresh=true' : ''}`;
+          const url = `${API_BASE_URL}/api/stock/${encodeURIComponent(clean)}${forceRefresh ? '?refresh=true&skip_chart=true' : ''}`;
           const resp = await fetchWithTimeout(url);
           if (!resp.ok) {
             const err = await resp.json().catch(() => ({}));
@@ -3714,12 +3760,20 @@ HTML_PAGE = """<!DOCTYPE html>
           const data = await resp.json();
           const rec = buildStockRecordFromBackend(data);
           rec._forceReviewRefresh = forceRefresh;
-          setAuditedStocksMap((prev) => ({ ...prev, [clean]: rec }));
-          setChartBars(rec.historicalBars || []);
+          setAuditedStocksMap((prev) => ({
+            ...prev,
+            [clean]: forceRefresh && prev[clean]?.historicalBars?.length && !(rec.historicalBars && rec.historicalBars.length)
+              ? { ...rec, historicalBars: prev[clean].historicalBars }
+              : rec,
+          }));
+          if (!forceRefresh) {
+            setChartBars(rec.historicalBars || []);
+          }
         } catch (err) {
           setApiError(err?.message || 'Backend error');
         } finally {
           setIsLoading(false);
+          setIsReauditing(false);
         }
       }, [policyMode, syncUrl]);
 
@@ -4579,7 +4633,7 @@ HTML_PAGE = """<!DOCTYPE html>
                         </div>
                       </div>
                       <div className="relative">
-                        {(isLoading || chartLoading) && (
+                        {((isLoading && !isReauditing) || chartLoading) && (
                           <div className="absolute inset-0 z-20 rounded-xl bg-[#07110E]/78 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2.5 anim-fade">
                             <div className="audit-spinner" />
                             <div className="text-xs font-tabular font-semibold text-[#F3DC8B] tracking-wider uppercase">{isLoading ? `Loading ${selectedTicker} market data...` : `Loading ${timeframe} OHLCV bars...`}</div>
@@ -5003,8 +5057,8 @@ async def _alpaca_chart_bars(sym: str, tf: str) -> List[Dict[str, Any]]:
         return []
     now = datetime.datetime.now(datetime.timezone.utc)
     tf_map = {
-        "1D": ("15Min", now - datetime.timedelta(days=3)),
-        "5D": ("1Hour", now - datetime.timedelta(days=7)),
+        "1D": ("15Min", now - datetime.timedelta(days=5)),
+        "5D": ("1Hour", now - datetime.timedelta(days=10)),
         "1M": ("1Day", now - datetime.timedelta(days=35)),
         "6M": ("1Day", now - datetime.timedelta(days=190)),
         "YTD": ("1Day", datetime.datetime(now.year, 1, 1, tzinfo=datetime.timezone.utc)),
@@ -5027,19 +5081,28 @@ async def _alpaca_chart_bars(sym: str, tf: str) -> List[Dict[str, Any]]:
             if resp.status_code != 200:
                 return []
             raw_bars = resp.json().get("bars") or []
+        if tf == "1D" and raw_bars:
+            latest_day = str(raw_bars[-1].get("t") or "")[:10]
+            day_bars = [b for b in raw_bars if str(b.get("t") or "").startswith(latest_day)]
+            if len(day_bars) >= 2:
+                raw_bars = day_bars
         out: List[Dict[str, Any]] = []
         for b in raw_bars:
             ts_raw = str(b.get("t") or "")
             if not ts_raw:
                 continue
-            t_val = ts_raw[:10] if timeframe in ("1Day", "1Week") else int(datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp())
+            if timeframe in ("1Day", "1Week"):
+                t_str = ts_raw[:10]
+            else:
+                t_str = ts_raw[:16].replace("T", " ")
+            c_val = round(float(b.get("c", 0)), 4)
             out.append({
-                "time": t_val,
-                "open": round(float(b.get("o", 0)), 4),
-                "high": round(float(b.get("h", 0)), 4),
-                "low": round(float(b.get("l", 0)), 4),
-                "close": round(float(b.get("c", 0)), 4),
-                "volume": int(b.get("v", 0) or 0),
+                "t": t_str,
+                "o": round(float(b.get("o", c_val)), 4),
+                "h": round(float(b.get("h", c_val)), 4),
+                "l": round(float(b.get("l", c_val)), 4),
+                "c": c_val,
+                "v": int(b.get("v", 0) or 0),
             })
         return out
     except Exception as exc:
