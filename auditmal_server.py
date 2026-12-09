@@ -3448,22 +3448,33 @@ HTML_PAGE = """<!DOCTYPE html>
         let rafId = null;
         let lastTs = 0;
         let accum = 0;
+        let bottomHoldMs = 0;
         const tick = (ts) => {
           const el = newsReelRef.current;
-          if (el && el.scrollHeight > el.clientHeight + 8) {
-            if (lastTs) {
-              accum += ((ts - lastTs) / 1000) * 24;
-              if (accum >= 1) {
-                const step = Math.floor(accum);
-                accum -= step;
-                if (el.scrollTop + el.clientHeight >= el.scrollHeight - 2) {
-                  el.scrollTop = 0;
+          if (el) {
+            const maxScroll = el.scrollHeight - el.clientHeight;
+            if (maxScroll > 8) {
+              if (lastTs) {
+                const dtMs = Math.min(ts - lastTs, 100);
+                if (el.scrollTop >= maxScroll - 1) {
+                  bottomHoldMs += dtMs;
+                  if (bottomHoldMs >= 1200) {
+                    el.scrollTop = 0;
+                    accum = 0;
+                    bottomHoldMs = 0;
+                  }
                 } else {
-                  el.scrollTop += step;
+                  bottomHoldMs = 0;
+                  accum += (dtMs / 1000) * 24;
+                  if (accum >= 1) {
+                    const step = Math.floor(accum);
+                    accum -= step;
+                    el.scrollTop = Math.min(maxScroll, el.scrollTop + step);
+                  }
                 }
               }
+              lastTs = ts;
             }
-            lastTs = ts;
           }
           rafId = requestAnimationFrame(tick);
         };
@@ -4386,7 +4397,7 @@ HTML_PAGE = """<!DOCTYPE html>
                           </div>
                         </div>
 
-                        <div ref={newsReelRef} className="space-y-2.5 max-h-72 overflow-y-auto pr-1 scroll-smooth">
+                        <div ref={newsReelRef} className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
                           {newsLoading ? (
                             <div className="py-6 text-center text-sm text-emerald-100/75">Loading live headlines for {activeStock.ticker}...</div>
                           ) : (() => {
