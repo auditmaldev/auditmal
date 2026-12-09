@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: auditmal-beta
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn auditmal_server:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: SEC_USER_AGENT
+        value: AuditMAL/1.0 (contact@auditmal.org)
+      - key: ALPACA_API_KEY
+        sync: false
+      - key: ALPACA_API_SECRET
+        sync: false
+      - key: FINNHUB_API_KEY
+        sync: false
+      - key: MARKETAUX_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TICKERBOT_API_KEY
+        sync: false

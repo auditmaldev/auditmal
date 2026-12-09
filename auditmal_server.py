@@ -1,0 +1,4935 @@
+import asyncio
+import datetime
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import time
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote_plus
+
+import httpx
+import yfinance as yf
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
+
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("auditmal")
+
+TICKERBOT_BASE_URL = os.getenv("TICKERBOT_BASE_URL", "https://api.tickerbot.io").rstrip("/")
+AI_PROVIDER = os.getenv("AI_PROVIDER", "auto").strip().lower()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate").strip()
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1").strip()
+OPENFEC_API_KEY = os.getenv("OPENFEC_API_KEY", "").strip()
+LDA_API_KEY = os.getenv("LDA_API_KEY", "").strip()
+ALPACA_API_KEY = os.getenv("ALPACA_API_KEY", "").strip()
+ALPACA_API_SECRET = os.getenv("ALPACA_API_SECRET", "").strip()
+FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
+MARKETAUX_API_KEY = os.getenv("MARKETAUX_API_KEY", "").strip()
+SEC_USER_AGENT = os.getenv("SEC_USER_AGENT", "AuditMAL/1.0 (compliance-audit@auditmal.org)").strip()
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auditmal_cache.db")
+USER_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auditmal_users.db")
+WHITEPAPER_PDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "AuditMAL_Whitepaper_v1.0.pdf")
+
+
+def _current_quarter_key() -> str:
+    now = datetime.date.today()
+    q = (now.month - 1) // 3 + 1
+    return f"{now.year}-Q{q}"
+
+
+# ---------------------------------------------------------------------------
+# SQLite Caching (60s Live Quotes, Quarterly Audits, 30-day AI Reviews)
+# ---------------------------------------------------------------------------
+def init_db() -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quote_cache (
+                ticker TEXT PRIMARY KEY,
+                quote_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_cache (
+                cache_key TEXT PRIMARY KEY,
+                audit_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_cache (
+                cache_key TEXT PRIMARY KEY,
+                review_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+
+
+def init_user_db() -> None:
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portfolio_holdings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticker TEXT NOT NULL UNIQUE,
+                shares REAL NOT NULL,
+                avg_cost REAL NOT NULL,
+                dividends_received REAL NOT NULL DEFAULT 0.0,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+
+
+def get_cached_quote(ticker: str, ttl_sec: int = 60) -> Optional[Dict[str, Any]]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT quote_json, updated_at FROM quote_cache WHERE ticker = ?",
+                (ticker.upper(),),
+            ).fetchone()
+            if row and (time.time() - row[1] < ttl_sec):
+                return json.loads(row[0])
+    except Exception as exc:
+        logger.warning("SQLite quote cache read failed: %s", exc)
+    return None
+
+
+def save_cached_quote(ticker: str, payload: Dict[str, Any]) -> None:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO quote_cache (ticker, quote_json, updated_at) VALUES (?, ?, ?)",
+                (ticker.upper(), json.dumps(payload), time.time()),
+            )
+    except Exception as exc:
+        logger.warning("SQLite quote cache write failed: %s", exc)
+
+
+CACHE_VERSION = "v9"
+
+
+def get_cached_audit(ticker: str, ttl_sec: int = 7776000) -> Optional[Dict[str, Any]]:
+    key = f"{ticker.upper()}_{_current_quarter_key()}_{CACHE_VERSION}"
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT audit_json, updated_at FROM audit_cache WHERE cache_key = ?",
+                (key,),
+            ).fetchone()
+            if row and (time.time() - row[1] < ttl_sec):
+                return json.loads(row[0])
+    except Exception as exc:
+        logger.warning("SQLite audit cache read failed: %s", exc)
+    return None
+
+
+def save_cached_audit(ticker: str, payload: Dict[str, Any]) -> None:
+    key = f"{ticker.upper()}_{_current_quarter_key()}_{CACHE_VERSION}"
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO audit_cache (cache_key, audit_json, updated_at) VALUES (?, ?, ?)",
+                (key, json.dumps(payload), time.time()),
+            )
+    except Exception as exc:
+        logger.warning("SQLite audit cache write failed: %s", exc)
+
+
+def get_cached_review(cache_key: str, max_age_sec: int = 2592000) -> Optional[Dict[str, Any]]:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT review_json, updated_at FROM review_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if row and (time.time() - row[1] < max_age_sec):
+                data = json.loads(row[0])
+                if data.get("provider") == "DETERMINISTIC_TEMPLATE_FALLBACK":
+                    return None
+                data["cached"] = True
+                return data
+    except Exception as exc:
+        logger.warning("SQLite review cache read failed: %s", exc)
+    return None
+
+
+def save_cached_review(cache_key: str, review: Dict[str, Any]) -> None:
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO review_cache (cache_key, review_json, updated_at) VALUES (?, ?, ?)",
+                (cache_key, json.dumps(review), time.time()),
+            )
+    except Exception as exc:
+        logger.warning("SQLite review cache write failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Whitepaper v1.0 Tier 3 Registries (SIPRI, PACs, Lobbying, Geopolitical)
+# ---------------------------------------------------------------------------
+SIPRI_TOP_100_KEYWORDS = [
+    "lockheed martin", "rtx", "raytheon", "northrop grumman", "general dynamics",
+    "boeing", "bae systems", "thales", "rheinmetall", "caci international",
+    "hanwha", "elbit systems", "l3harris", "huntington ingalls", "leidos",
+    "safran", "leonardo", "kratos defense", "aerovironment", "textron",
+    "kongsberg", "saab", "rafael advanced", "israel aerospace industries",
+]
+
+EXCLUDED_PAC_FEC_IDS: Dict[str, str] = {
+    "C00797670": "American Israel Public Affairs Committee PAC (AIPAC PAC)",
+    "C00799031": "United Democracy Project (UDP - AIPAC Super PAC)",
+    "C00710848": "DMFI PAC (Democratic Majority for Israel PAC)",
+    "C00247403": "NORPAC",
+    "C00699470": "Pro-Israel America PAC",
+    "C00740936": "Pro-Israel America Action Fund",
+    "C00345132": "Republican Jewish Coalition PAC",
+    "C00687657": "American Pro-Israel PAC",
+    "C00138701": "Americans for Good Government",
+    "C00113019": "Americans United in Support of Democracy",
+    "C00169136": "Garden State PAC",
+    "C00473249": "Grand Canyon State Caucus",
+    "C00131557": "Heartland PAC",
+    "C00199950": "MOPAC",
+    "C00189696": "Multi-Issue PAC",
+    "C00147983": "National Action Committee",
+    "C00150995": "National PAC (NATPAC)",
+    "C00932897": "New Yorkers Fighting Back",
+    "C00378216": "SunPAC",
+    "C00102368": "The Desert Caucus",
+    "C00135541": "To Protect Our Heritage PAC",
+    "C00127811": "US Israel PAC",
+    "C00138560": "Washington PAC (WAPAC)",
+    "C00203182": "Women's Pro-Israel National PAC",
+    "C00305607": "Young Jewish Leadership PAC",
+    "C00891259": "Zioness PAC",
+    "C00548628": "Zionist Organization of America",
+    "C00236596": "Tracked Pro-Israel PAC (C00236596)",
+}
+
+EXCLUDED_LOBBYING_ENTITIES = [
+    "american israel public affairs committee", "aipac",
+    "american israel education foundation", "united democracy project",
+    "democratic majority for israel", "joint action committee for public affairs",
+    "jstreetpac", "edw action fund", "elect chicago women",
+    "pro-choice majority action", "united for progress",
+    "zionist organization of america", "act for america",
+    "middle east forum", "islamist watch",
+    "intelligent advocacy network", "network contagion research institute",
+]
+
+DUAL_USE_PSC_CODES = [
+    ["DA01"], ["DA10"], ["DB01"], ["DB10"], ["DC01"], ["DC10"], ["DD01"],
+    ["DE01"], ["DE02"], ["DF01"], ["DF10"], ["DG01"], ["DG10"], ["DH01"],
+    ["DH10"], ["DJ01"], ["DJ10"], ["DK01"], ["DK10"], ["7A20"], ["7E20"],
+    ["D301"], ["D302"], ["D304"], ["D305"], ["D306"], ["D307"], ["D308"],
+    ["D310"], ["D314"], ["58"], ["63"],
+]
+
+KINETIC_PSC_GROUPS = [["10"], ["11"], ["12"], ["13"], ["14"]]
+
+GEOPOLITICAL_EXCLUSIONS: Dict[str, Dict[str, str]] = {
+    "TXN": {"category": "DEFENSE_WEAPONS_COMPONENTS", "source": "U.S. Senate PSI / Defense Electronics Screen", "summary": "Supplies military/aerospace defense electronics and subject to U.S. Senate investigations and lawsuits regarding microchips recovered in missiles and attack drones.", "override": "true"},
+    "LMT": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI / AFSC Investigate", "summary": "Prime defense & weapons manufacturer supplying munitions used in conflict zones.", "override": "true"},
+    "RTX": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI / AFSC Investigate", "summary": "Prime defense contractor producing missiles and munitions.", "override": "true"},
+    "NOC": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI / AFSC Investigate", "summary": "Defense & aerospace weapons systems contractor.", "override": "true"},
+    "GD": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI / AFSC Investigate", "summary": "Combat systems, munitions, and defense contractor.", "override": "true"},
+    "BA": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI / AFSC Investigate", "summary": "Military aircraft and guided munitions supplier.", "override": "true"},
+    "LHX": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "AFSC Investigate", "summary": "Defense electronics and tactical weapons supplier.", "override": "true"},
+    "HII": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI Top 100", "summary": "Military shipbuilding and defense systems contractor.", "override": "true"},
+    "PLTR": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate", "summary": "Military AI targeting and defense intelligence contracting.", "override": "true"},
+    "ESLT": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "AFSC Investigate / Who Profits", "summary": "Elbit Systems military drones, surveillance, and weapons systems.", "override": "true"},
+    "CAT": {"category": "OCCUPATION_SETTLEMENTS", "source": "AFSC Investigate / Who Profits", "summary": "Heavy equipment used in occupied territory demolitions and settlement infrastructure.", "override": "true"},
+    "MSI": {"category": "OCCUPATION_SETTLEMENTS", "source": "UN OHCHR Database", "summary": "Parent of Motorola Solutions Israel Ltd. (surveillance/communications in occupied territories).", "override": "true"},
+    "BKNG": {"category": "OCCUPATION_SETTLEMENTS", "source": "UN OHCHR Database", "summary": "Parent of Booking.com B.V. (listings in occupied settlements).", "override": "true"},
+    "ABNB": {"category": "OCCUPATION_SETTLEMENTS", "source": "UN OHCHR Database", "summary": "Listings in occupied settlement territories.", "override": "true"},
+    "EXPE": {"category": "OCCUPATION_SETTLEMENTS", "source": "UN OHCHR Database", "summary": "Travel listings in occupied settlement territories.", "override": "true"},
+    "TRIP": {"category": "OCCUPATION_SETTLEMENTS", "source": "UN OHCHR Database", "summary": "Travel listings in occupied settlement territories.", "override": "true"},
+    "HPE": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate / Who Profits", "summary": "Biometric and military IT infrastructure contracts.", "override": "true"},
+    "HPQ": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate / Who Profits", "summary": "Hardware/IT systems linked to occupation checkpoint infrastructure.", "override": "true"},
+    "CVX": {"category": "OCCUPATION_SETTLEMENTS", "source": "Who Profits", "summary": "Energy extraction operations in contested offshore zones.", "override": "true"},
+    "GOOGL": {"category": "CONFLICT_SURVEILLANCE", "source": "Conflict-Zone Surveillance Override (Project Nimbus / DoD JWCC)", "summary": "Dedicated military/occupation cloud & AI surveillance contracting flagged under Tier 3.1b override.", "override": "true"},
+    "GOOG": {"category": "CONFLICT_SURVEILLANCE", "source": "Conflict-Zone Surveillance Override (Project Nimbus / DoD JWCC)", "summary": "Dedicated military/occupation cloud & AI surveillance contracting flagged under Tier 3.1b override.", "override": "true"},
+    "AMZN": {"category": "CONFLICT_SURVEILLANCE", "source": "Conflict-Zone Surveillance Override (Project Nimbus / DoD JWCC)", "summary": "Dedicated military/occupation cloud & AI surveillance contracting flagged under Tier 3.1b override.", "override": "true"},
+    "MSFT": {"category": "CONFLICT_SURVEILLANCE", "source": "Conflict-Zone Surveillance Override (DoD JWCC / Military Cloud AI)", "summary": "Military cloud, DoD JWCC, and conflict-zone AI/surveillance contracting flagged under Tier 3.1b override.", "override": "true", "mode": "ALL"},
+    "NVDA": {"category": "SOVEREIGN_RD_CONCENTRATION", "source": "Whitepaper Rule 3.1c (Strict Mode Gate)", "summary": "~12.2% R&D workforce concentration and defense-adjacent AI data-center infrastructure in contested zones (Hard-Fail in Strict Mode; passes with notice in Standard Mode).", "override": "true", "mode": "STRICT"},
+    "AAPL": {"category": "SOVEREIGN_CAPEX_CONCENTRATION", "source": "Whitepaper Rule 3.1c (Strict Mode Gate)", "summary": ">$100M sovereign R&D/capex footprint in contested zones (Hard-Fail in Strict Mode; passes with notice in Standard Mode).", "override": "true", "mode": "STRICT"},
+    "ORCL": {"category": "CONFLICT_SURVEILLANCE", "source": "DoD JWCC / Military Cloud Override", "summary": "Dedicated DoD JWCC military cloud and defense surveillance database infrastructure.", "override": "true", "mode": "ALL"},
+    "INTC": {"category": "OCCUPATION_SETTLEMENTS", "source": "AFSC Investigate / Who Profits", "summary": "Major semiconductor fabrication and military-linked R&D operations in contested zones.", "override": "true"},
+    "DELL": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate / Who Profits", "summary": "Military server and defense data-center supply contracts.", "override": "true"},
+    "IBM": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate / Who Profits", "summary": "Biometric border/population registry and defense IT contracting.", "override": "true"},
+}
+
+SUBSIDIARY_PARENT_HINTS = {
+    "motorola solutions": "MSI",
+    "booking.com": "BKNG",
+    "elbit": "ESLT",
+    "pratt & whitney": "RTX",
+    "collins aerospace": "RTX",
+    "sikorsky": "LMT",
+    "gulfstream": "GD",
+    "mellanox": "NVDA",
+    "amazon web services": "AMZN",
+    "google support services": "GOOGL",
+    "microsoft": "MSFT",
+}
+
+MEDIA_CONTENT_EXCLUSIONS: Dict[str, Dict[str, str]] = {
+    "TTWO": {
+        "type": "HARD_FAIL",
+        "reason": "Tier 1 Rule 1.2: Explicit adult media & sexual themes in flagship franchises (Take-Two / Rockstar Grand Theft Auto series, 0% tolerance).",
+    },
+    "PLTK": {
+        "type": "BORDERLINE",
+        "reason": "Tier 1 Borderline Audit: Social casino & simulated gambling portrayals (Playtika) — manual review required.",
+    },
+}
+
+_ADULT_MEDIA_RE = re.compile(
+    r"\b(adult entertainment|pornography|adult club|strip club|explicit sexual|erotic|prostitution|brothel|escort service|onlyfans)\b",
+    re.I,
+)
+_GAMBLING_PORTRAYAL_RE = re.compile(
+    r"\b(loot box|loot boxes|gacha|simulated gambling|social casino|virtual casino|poker game|slot machine game|casino minigame|in-game betting|gambling simulation)\b",
+    re.I,
+)
+
+
+def _evaluate_media_content_flag(
+    sym: str,
+    company_name: Optional[str],
+    sector: Optional[str],
+    industry: Optional[str],
+    description: Optional[str],
+) -> Optional[Dict[str, str]]:
+    if sym in MEDIA_CONTENT_EXCLUSIONS:
+        return MEDIA_CONTENT_EXCLUSIONS[sym]
+    haystack = f"{company_name or ''} | {sector or ''} | {industry or ''} | {description or ''}"
+    if _ADULT_MEDIA_RE.search(haystack):
+        return {
+            "type": "HARD_FAIL",
+            "reason": "Tier 1 Rule 1.2: Explicit adult media / sexual content in business description (0% tolerance).",
+        }
+    if _GAMBLING_PORTRAYAL_RE.search(haystack):
+        return {
+            "type": "BORDERLINE",
+            "reason": "Tier 1 Borderline Audit: Portrayals of gambling, simulated casinos, or loot-box wagering — manual review required.",
+        }
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Whitepaper v1.0 Prohibited Services & Multi-Segment Exposure Registry
+# ---------------------------------------------------------------------------
+PROHIBITED_SERVICES_REGISTRY: Dict[str, List[Dict[str, str]]] = {
+    "TXN": [
+        {"category": "Defense & Military Weapons Components", "severity": "HARD_FAIL", "tier": "Tier 3", "rule": "Rule 3.1a / 3.1c", "detail": "Manufactures military-grade aerospace/defense electronics and is under scrutiny for semiconductor components recovered in missiles and attack drones."}
+    ],
+    "COST": [
+        {"category": "Alcohol & Intoxicants (Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Major retail seller & private-label producer of spirits, wine, and beer (Kirkland Signature Liquor)."},
+        {"category": "Tobacco & Nicotine Distribution", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Wholesale & business-center distribution of cigarettes and tobacco products."},
+        {"category": "Non-Halal / Pork Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "High-volume warehouse retail and food-court sales of pork and non-halal meat products."},
+    ],
+    "WMT": [
+        {"category": "Alcohol & Intoxicants (Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Large-scale grocery & supercenter sales of beer, wine, and spirits."},
+        {"category": "Tobacco & Nicotine Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Retail distribution of cigarettes and tobacco products across stores and Sam's Club."},
+        {"category": "Non-Halal / Pork Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Substantial pork and non-halal meat retail operations."},
+        {"category": "Conventional Credit / Riba Services", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Interest-bearing consumer credit and financial services partnerships."},
+    ],
+    "TGT": [
+        {"category": "Alcohol & Intoxicants (Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Nationwide grocery & liquor retail including private-label wine and spirits."},
+        {"category": "Non-Halal / Pork Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Grocery retail of pork and non-halal meat products."},
+        {"category": "Co-Branded Interest Credit (Riba)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Interest-bearing Target Circle / RedCard revolving credit profit-sharing."},
+    ],
+    "KR": [
+        {"category": "Alcohol & Intoxicants (Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Supermarket wine, beer, and spirits retail."},
+        {"category": "Tobacco & Nicotine Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Retail sales of cigarettes and tobacco products."},
+        {"category": "Non-Halal / Pork Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Substantial pork and non-halal meat sales."},
+    ],
+    "BJ": [
+        {"category": "Alcohol & Intoxicants (Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Warehouse club retail of beer, wine, and liquor."},
+        {"category": "Tobacco & Non-Halal Meat Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Wholesale distribution of tobacco and pork products."},
+    ],
+    "ACI": [
+        {"category": "Alcohol, Tobacco & Pork Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Albertsons/Safeway grocery sales of liquor, tobacco, and pork products."},
+    ],
+    "CASY": [
+        {"category": "Tobacco & Alcohol Convenience Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Core convenience-store revenue derived from tobacco, nicotine, beer, and lottery sales."},
+    ],
+    "MUSA": [
+        {"category": "Tobacco & Nicotine Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Major share of merchandise profit derived from cigarettes and nicotine products."},
+    ],
+    "DG": [
+        {"category": "Tobacco & Alcohol Retail", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Widespread retail sales of tobacco products, beer, and wine."},
+    ],
+    "SYY": [
+        {"category": "Non-Halal / Pork & Alcohol Foodservice", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Broadline distribution of pork and alcoholic beverages to hospitality clients."},
+    ],
+    "MAR": [
+        {"category": "Alcohol & Casino Hospitality", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Hotel bar/alcohol revenues and casino-resort management fees."},
+    ],
+    "HLT": [
+        {"category": "Alcohol & Casino Hospitality", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Hotel bar/liquor service and resort casino partnerships."},
+    ],
+    "RCL": [
+        {"category": "Casinos & Alcohol (Maysir / Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Onboard cruise casinos and high-margin alcoholic beverage packages."},
+    ],
+    "CCL": [
+        {"category": "Casinos & Alcohol (Maysir / Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Onboard cruise casinos and alcoholic beverage revenue."},
+    ],
+    "NCLH": [
+        {"category": "Casinos & Alcohol (Maysir / Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Onboard cruise casinos and alcoholic beverage revenue."},
+    ],
+    "MCD": [
+        {"category": "Non-Halal / Pork Menu Operations", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Global core menu items containing pork (bacon, sausage, McRib) and non-halal meats."},
+    ],
+    "YUM": [
+        {"category": "Non-Halal / Pork Menu Operations", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Global restaurant operations serving pork toppings and non-halal meat."},
+    ],
+    "DRI": [
+        {"category": "Alcohol & Non-Halal Dining", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Full-service restaurant bar/alcohol sales and pork menu items."},
+    ],
+    "NFLX": [
+        {"category": "Explicit / Adult Media Content", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Original production and global streaming of explicit adult and mature-rated content."},
+    ],
+    "DIS": [
+        {"category": "Adult Media, Alcohol & Sports Betting", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "ESPN BET sportsbook licensing, theme-park/cruise alcohol sales, and mature media distribution."},
+    ],
+    "PYPL": [
+        {"category": "Interest-Bearing Credit (Riba)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Interest-bearing PayPal Credit, working-capital loans, and interest on customer balances."},
+    ],
+    "AXP": [
+        {"category": "Conventional Riba Lending & Credit Cards", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Core revenue from revolving interest-bearing credit cards and consumer/commercial lending."},
+    ],
+    "COF": [
+        {"category": "Conventional Riba Banking & Credit", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Interest-bearing credit cards, auto loans, and commercial banking."},
+    ],
+    "HOOD": [
+        {"category": "Margin Lending, Options & Interest (Riba)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Core revenue from margin lending interest, securities lending, and interest-bearing cash sweeps."},
+    ],
+    "BRK-B": [
+        {"category": "Conventional Insurance & Banking Holdings", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Core insurance underwriting (GEICO, Gen Re) and major conventional bank holdings."},
+    ],
+    "BRK-A": [
+        {"category": "Conventional Insurance & Banking Holdings", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Core insurance underwriting (GEICO, Gen Re) and major conventional bank holdings."},
+    ],
+}
+
+_PROHIBITED_ACTIVITY_SCANNERS = [
+    ("Conventional Banking & Riba Lending", "HARD_FAIL", "Tier 1", "Rule 1.2", re.compile(r"\b(commercial bank|regional bank|banks - diversified|banks - regional|credit union|mortgage finance|consumer finance|consumer lending|investment banking|brokerage|capital markets|asset management|credit services|margin lending|payday loan)\b", re.I), "Core operations in conventional interest-bearing banking, lending, or brokerage (0% tolerance)."),
+    ("Conventional Insurance (Gharar)", "HARD_FAIL", "Tier 1", "Rule 1.2", re.compile(r"\b(insurance|reinsurance|property & casualty|life & health insurance|underwriters|annuities)\b", re.I), "Conventional commercial insurance or reinsurance underwriting (0% tolerance)."),
+    ("Alcohol & Intoxicants (Khamr)", "HARD_FAIL", "Tier 1", "Rule 1.2", re.compile(r"\b(brewery|breweries|brewers|distillery|distilleries|distillers|winery|wineries|vintners|alcoholic beverage|liquor|spirits|beer|wine)\b", re.I), "Production, distribution, or material retail of alcoholic beverages (0% tolerance)."),
+    ("Tobacco, Vaping & Cannabis", "HARD_FAIL", "Tier 1", "Rule 1.2", re.compile(r"\b(tobacco|cigarette|cigarettes|cigar|vaping|e-cigarette|nicotine|recreational cannabis|marijuana)\b", re.I), "Production or retail distribution of tobacco, vaping, or recreational cannabis (0% tolerance)."),
+    ("Gambling & Betting (Maysir)", "HARD_FAIL", "Tier 1", "Rule 1.2", re.compile(r"\b(casino|casinos|gambling|sportsbook|lottery|lotteries|igaming|wagering|pari-mutuel|betting)\b", re.I), "Real-money gambling, casino, sportsbook, or lottery operations (0% tolerance)."),
+    ("Swine & Pork Operations", "HARD_FAIL", "Tier 1", "Rule 1.2", re.compile(r"\b(pork|swine|hog farming|bacon|ham processing)\b", re.I), "Processing, farming, or material retail of pork / swine products (0% tolerance)."),
+    ("Adult / Explicit Media", "HARD_FAIL", "Tier 1", "Rule 1.2", _ADULT_MEDIA_RE, "Explicit adult media or prohibited entertainment content (0% tolerance)."),
+    ("Kinetic Weapons & Defense Systems", "HARD_FAIL", "Tier 3", "Rule 3.1a", re.compile(r"\b(aerospace & defense|defense contractor|munitions|ordnance|guided missile|missiles|armored vehicle|small arms|ammunition|fighter jet|military drone|weapons system)\b", re.I), "Kinetic weapons, munitions, or military combat systems (0% tolerance)."),
+]
+
+
+def _detect_prohibited_services(
+    sym: str,
+    company_name: Optional[str],
+    sector: Optional[str],
+    industry: Optional[str],
+    sic_code: Any,
+    sic_description: Optional[str],
+    description: Optional[str],
+    asset_type: str,
+    media_flag: Optional[Dict[str, str]],
+    tier3_data: Dict[str, Any],
+    total_revenue: Optional[float],
+    interest_income: float,
+    total_debt: Optional[float],
+    cash_and_mkt: Optional[float],
+    mkt_cap_36m: Optional[float],
+) -> List[Dict[str, str]]:
+    items: List[Dict[str, str]] = []
+    seen_cats = set()
+
+    def add_item(cat: str, sev: str, tier: str, rule: str, detail: str) -> None:
+        key = (cat.lower(), tier)
+        if key not in seen_cats:
+            seen_cats.add(key)
+            items.append({"category": cat, "severity": sev, "tier": tier, "rule": rule, "detail": detail})
+
+    # 1. Explicit multi-segment registry (e.g. COST, WMT, TGT, MAR, etc.)
+    for entry in PROHIBITED_SERVICES_REGISTRY.get(sym, []):
+        add_item(entry["category"], entry["severity"], entry["tier"], entry["rule"], entry["detail"])
+
+    # 2. Asset structure (Preferred Shares)
+    if asset_type == "PFD":
+        add_item("Preferred Share Structure", "HARD_FAIL", "Tier 1", "Rule 1.1", "Preferred shares carry prohibited dividend/liquidation seniority under AAOIFI Standard No. 21.")
+
+    # 3. Media content flags
+    if media_flag:
+        if media_flag.get("type") == "HARD_FAIL":
+            add_item("Adult / Explicit Media", "HARD_FAIL", "Tier 1", "Rule 1.2", media_flag.get("reason", "Explicit adult media exclusion."))
+        elif media_flag.get("type") == "BORDERLINE":
+            add_item("Simulated Gambling / Loot Boxes", "BORDERLINE", "Tier 1", "Borderline Audit", media_flag.get("reason", "Simulated gambling portrayals require manual review."))
+
+    # 4. Automated SIC / sector / industry / description scan
+    haystack = f"{company_name or ''} | {sector or ''} | {industry or ''} | {sic_description or ''} | {(description or '')[:1200]}"
+    for cat, sev, tier, rule, regex, detail in _PROHIBITED_ACTIVITY_SCANNERS:
+        if regex.search(haystack):
+            add_item(cat, sev, tier, rule, detail)
+
+    # 5. Tier 1 quantitative impure / interest income
+    if total_revenue and total_revenue > 0 and interest_income > 0:
+        impure_pct = (interest_income / total_revenue) * 100.0
+        if impure_pct >= 5.0:
+            add_item("Excessive Interest / Impure Revenue", "HARD_FAIL", "Tier 1", "Rule 1.3", f"Non-permissible / interest income is {impure_pct:.2f}% of revenue (exceeds 5.00% AAOIFI cap).")
+        elif impure_pct > 0.0:
+            add_item("Incidental Interest Income (Tathir)", "TATHIR_REQUIRED", "Tier 1", "Rule 1.3 / Tathir", f"Earns {impure_pct:.2f}% of revenue from interest; permissible under 5% cap with dividend purification.")
+
+    # 6. Tier 2 balance-sheet Riba caps
+    if mkt_cap_36m and mkt_cap_36m > 0:
+        if total_debt is not None and (total_debt / mkt_cap_36m) * 100.0 >= 30.0:
+            add_item("Excessive Interest-Bearing Debt (Riba)", "HARD_FAIL", "Tier 2", "Clause 3/4/2", f"Debt is {(total_debt / mkt_cap_36m) * 100.0:.2f}% of 36M avg market cap (exceeds 30.00% cap).")
+        if cash_and_mkt is not None and (cash_and_mkt / mkt_cap_36m) * 100.0 >= 30.0:
+            add_item("Excessive Interest-Bearing Cash/Securities", "HARD_FAIL", "Tier 2", "Clause 3/4/3", f"Cash & short-term securities are {(cash_and_mkt / mkt_cap_36m) * 100.0:.2f}% of 36M avg market cap (exceeds 30.00% cap).")
+
+    # 7. Tier 3 Defense, PAC/LDA, and Geopolitical flags
+    if tier3_data.get("sipri_match") or (tier3_data.get("kinetic_dod_usd") or 0.0) > 0:
+        add_item("SIPRI / Kinetic Weapons Contracting", "HARD_FAIL", "Tier 3", "Rule 3.1a", "Identified on SIPRI Top 100 or holding FPDS kinetic weapons contracts (0% tolerance).")
+    dod_ratio = tier3_data.get("dod_ratio_pct") or 0.0
+    if dod_ratio >= 1.0:
+        add_item("Excessive DoD Military Contracting", "HARD_FAIL", "Tier 3", "Rule 3.1b", f"Dual-use Department of Defense obligations are {dod_ratio:.2f}% of revenue (exceeds 1.00% cap).")
+    elif dod_ratio > 0.0:
+        add_item("Dual-Use DoD Contracting (Under Cap)", "TATHIR_REQUIRED", "Tier 3", "Rule 3.1b", f"Holds {dod_ratio:.2f}% dual-use DoD revenue (under 1.00% cap; included in Tathir purification).")
+    if (tier3_data.get("pac_disbursements_4yr_usd") or 0.0) > 0 or tier3_data.get("lda_flag"):
+        matched = tier3_data.get("pac_matched_entity") or tier3_data.get("lda_matched_entity") or "Tracked Excluded Entity"
+        add_item("Prohibited PAC / Lobbying Disbursements", "HARD_FAIL", "Tier 3", "Rule 3.2", f"4-year OpenFEC / Senate LDA match: {matched} (0% tolerance).")
+    geo = tier3_data.get("geopolitical_flag")
+    if geo:
+        geo_mode = geo.get("mode", "ALL")
+        sev = "STRICT_FAIL" if geo_mode == "STRICT" else "HARD_FAIL"
+        rule_lbl = "Rule 3.1c (Strict)" if geo_mode == "STRICT" else "Rule 3.1b / Geopolitical"
+        cat_lbl = "Sovereign Capex / R&D Gate (Strict)" if geo_mode == "STRICT" else "Conflict-Zone Surveillance / Occupation"
+        add_item(cat_lbl, sev, "Tier 3", rule_lbl, f"{geo.get('source', 'Geopolitical Screen')}: {geo.get('summary', '')}")
+
+    return items
+
+USASPENDING_SUBSIDIARY_ALIASES: Dict[str, List[str]] = {
+    "MSFT": ["Microsoft Corporation", "Microsoft"],
+    "NVDA": ["NVIDIA Corporation", "Nvidia"],
+    "AMZN": ["Amazon Web Services", "Amazon.com"],
+    "GOOGL": ["Google Support Services", "Google LLC"],
+    "GOOG": ["Google Support Services", "Google LLC"],
+    "ORCL": ["Oracle America", "Oracle Corporation"],
+    "PLTR": ["Palantir Technologies", "Palantir USG"],
+    "LMT": ["Lockheed Martin"],
+    "RTX": ["Raytheon", "RTX Corporation", "Pratt & Whitney"],
+}
+
+
+# ---------------------------------------------------------------------------
+# Free yfinance Helpers (Live Quotes, Charts, 36M Avg Market Cap, Search)
+# ---------------------------------------------------------------------------
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return None if (math.isnan(f) or math.isinf(f)) else f
+    except Exception:
+        return None
+
+
+def _df_first_val(df: Any, candidate_rows: List[str]) -> Optional[float]:
+    if df is None or getattr(df, "empty", True):
+        return None
+    for row_name in candidate_rows:
+        if row_name in df.index:
+            series = df.loc[row_name].dropna()
+            if len(series) > 0:
+                return _safe_float(series.iloc[0])
+    return None
+
+
+def _yf_fetch_quote_and_36m(sym: str, need_financials: bool = False) -> Dict[str, Any]:
+    t = yf.Ticker(sym)
+    info: Dict[str, Any] = {}
+    try:
+        info = t.info or {}
+    except Exception as exc:
+        logger.warning("yfinance info failed for %s: %s", sym, exc)
+
+    price = _safe_float(info.get("currentPrice") or info.get("regularMarketPrice") or info.get("navPrice"))
+    prev_close = _safe_float(info.get("previousClose") or info.get("regularMarketPreviousClose"))
+    open_px = _safe_float(info.get("open") or info.get("regularMarketOpen"))
+    day_low = _safe_float(info.get("dayLow") or info.get("regularMarketDayLow"))
+    day_high = _safe_float(info.get("dayHigh") or info.get("regularMarketDayHigh"))
+    w52_low = _safe_float(info.get("fiftyTwoWeekLow"))
+    w52_high = _safe_float(info.get("fiftyTwoWeekHigh"))
+    volume = _safe_float(info.get("volume") or info.get("regularMarketVolume"))
+    mkt_cap_pit = _safe_float(info.get("marketCap"))
+    shares_out = _safe_float(info.get("sharesOutstanding"))
+
+    # 1Y daily bars for default chart
+    bars_1y: List[Dict[str, Any]] = []
+    try:
+        hist_1y = t.history(period="1y", interval="1d", auto_adjust=True)
+        if hist_1y is not None and not hist_1y.empty:
+            for idx, r in hist_1y.iterrows():
+                c_val = _safe_float(r.get("Close"))
+                if c_val is not None:
+                    bars_1y.append({
+                        "t": idx.strftime("%Y-%m-%d"),
+                        "o": _safe_float(r.get("Open")) or c_val,
+                        "h": _safe_float(r.get("High")) or c_val,
+                        "l": _safe_float(r.get("Low")) or c_val,
+                        "c": c_val,
+                        "v": _safe_float(r.get("Volume")) or 0,
+                    })
+            if price is None and bars_1y:
+                price = bars_1y[-1]["c"]
+            if prev_close is None and len(bars_1y) >= 2:
+                prev_close = bars_1y[-2]["c"]
+    except Exception as exc:
+        logger.warning("yfinance 1y history failed for %s: %s", sym, exc)
+
+    day_change = (price - prev_close) if (price is not None and prev_close is not None) else None
+    change_pct = ((day_change / prev_close) * 100.0) if (day_change is not None and prev_close) else None
+
+    # 36-Month Trailing Average Market Cap
+    mkt_cap_36m = mkt_cap_pit
+    try:
+        hist_3y = t.history(period="3y", interval="1mo", auto_adjust=True)
+        if hist_3y is not None and not hist_3y.empty and shares_out and shares_out > 0:
+            closes = [_safe_float(x) for x in hist_3y["Close"].tolist()]
+            closes = [c for c in closes if c is not None]
+            if closes:
+                avg_px = sum(closes) / len(closes)
+                computed_36m = avg_px * shares_out
+                if computed_36m > 0:
+                    mkt_cap_36m = computed_36m
+    except Exception as exc:
+        logger.warning("yfinance 36M avg market cap failed for %s: %s", sym, exc)
+
+    out: Dict[str, Any] = {
+        "company_name": info.get("longName") or info.get("shortName"),
+        "exchange": info.get("exchange"),
+        "sector": info.get("sector"),
+        "industry": info.get("industry"),
+        "description": info.get("longBusinessSummary"),
+        "asset_type": "ETF" if info.get("quoteType") == "ETF" else "CS",
+        "price": price,
+        "previous_close": prev_close,
+        "open": open_px,
+        "day_low": day_low,
+        "day_high": day_high,
+        "fifty_two_week_low": w52_low,
+        "fifty_two_week_high": w52_high,
+        "volume": volume,
+        "day_change": day_change,
+        "change_1d_pct": change_pct,
+        "market_cap_pit": mkt_cap_pit,
+        "market_cap_36m": mkt_cap_36m,
+        "shares_outstanding": shares_out,
+        "dividend_ttm": _safe_float(info.get("dividendRate")),
+        "bars": bars_1y,
+    }
+
+    if need_financials:
+        try:
+            inc = t.income_stmt
+            bs = t.balance_sheet
+            fin_ccy = (info.get("financialCurrency") or info.get("currency") or "USD").upper()
+            fx_rate = 1.0
+            if fin_ccy != "USD":
+                try:
+                    fx_t = yf.Ticker(f"{fin_ccy}USD=X")
+                    fx_val = _safe_float(getattr(fx_t.fast_info, "last_price", None))
+                    if not fx_val:
+                        fx_h = fx_t.history(period="5d")
+                        if fx_h is not None and not fx_h.empty:
+                            fx_val = _safe_float(fx_h["Close"].iloc[-1])
+                    if fx_val and fx_val > 0:
+                        fx_rate = fx_val
+                except Exception as fx_exc:
+                    logger.warning("FX conversion failed for %s (%s->USD): %s", sym, fin_ccy, fx_exc)
+
+            rev_raw = _df_first_val(inc, ["Total Revenue", "Operating Revenue"]) or _safe_float(info.get("totalRevenue"))
+            int_raw = _df_first_val(inc, ["Interest Income", "Interest Income Non Operating"])
+            st_debt = _df_first_val(bs, ["Current Debt", "Short Term Debt"])
+            lt_debt = _df_first_val(bs, ["Long Term Debt"])
+            cap_lease = _df_first_val(bs, ["Capital Lease Obligations", "Long Term Capital Lease Obligation", "Current Capital Lease Obligation"]) or 0.0
+            if st_debt is not None or lt_debt is not None:
+                total_debt_bs = (st_debt or 0.0) + (lt_debt or 0.0) + cap_lease
+            else:
+                raw_td = _df_first_val(bs, ["Total Debt"]) or _safe_float(info.get("totalDebt"))
+                op_lease = (_df_first_val(bs, ["Operating Lease Liability", "Long Term Operating Lease Liability"]) or 0.0) + (_df_first_val(bs, ["Current Operating Lease Liability"]) or 0.0)
+                total_debt_bs = max(0.0, raw_td - op_lease) if (raw_td is not None and op_lease > 0) else raw_td
+            cash_raw = (
+                _df_first_val(bs, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"])
+                or _safe_float(info.get("totalCash"))
+            )
+            out["financial_currency_converted"] = f"{fin_ccy}->USD@{fx_rate:.4f}"
+            out["total_revenue"] = rev_raw * fx_rate if rev_raw is not None else None
+            out["interest_income"] = int_raw * fx_rate if int_raw is not None else None
+            out["total_debt"] = total_debt_bs * fx_rate if total_debt_bs is not None else None
+            out["cash_and_marketable"] = cash_raw * fx_rate if cash_raw is not None else None
+        except Exception as exc:
+            logger.warning("yfinance financials fallback failed for %s: %s", sym, exc)
+
+    return out
+
+
+def _yf_chart_bars(sym: str, tf: str) -> List[Dict[str, Any]]:
+    tf_map = {
+        "1D": ("1d", "5m"),
+        "5D": ("5d", "15m"),
+        "1M": ("1mo", "1d"),
+        "6M": ("6mo", "1d"),
+        "YTD": ("ytd", "1d"),
+        "1Y": ("1y", "1d"),
+        "5Y": ("5y", "1wk"),
+    }
+    period, interval = tf_map.get(tf, ("1y", "1d"))
+    hist = yf.Ticker(sym).history(period=period, interval=interval, auto_adjust=True)
+    bars: List[Dict[str, Any]] = []
+    if hist is not None and not hist.empty:
+        for idx, r in hist.iterrows():
+            c_val = _safe_float(r.get("Close"))
+            if c_val is not None:
+                bars.append({
+                    "t": idx.strftime("%Y-%m-%d %H:%M" if interval in ("5m", "15m") else "%Y-%m-%d"),
+                    "o": _safe_float(r.get("Open")) or c_val,
+                    "h": _safe_float(r.get("High")) or c_val,
+                    "l": _safe_float(r.get("Low")) or c_val,
+                    "c": c_val,
+                    "v": _safe_float(r.get("Volume")) or 0,
+                })
+    return bars
+
+
+def _yf_search_sync(query: str, limit: int = 10) -> List[Dict[str, Any]]:
+    try:
+        srch = yf.Search(query, max_results=limit)
+        quotes = getattr(srch, "quotes", None) or []
+        out = []
+        for q in quotes:
+            sym = (q.get("symbol") or "").upper()
+            if not sym:
+                continue
+            out.append({
+                "ticker": sym,
+                "name": q.get("longname") or q.get("shortname") or sym,
+                "exchange": q.get("exchange") or "US",
+                "asset_type": "ETF" if q.get("quoteType") == "ETF" else "CS",
+            })
+        return out
+    except Exception as exc:
+        logger.warning("yfinance Search fallback failed: %s", exc)
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Tickerbot API Client + SEC EDGAR XBRL Fallback
+# ---------------------------------------------------------------------------
+class TickerbotError(Exception):
+    def __init__(self, status_code: int, message: str):
+        self.status_code = status_code
+        self.message = message
+        super().__init__(f"Tickerbot HTTP {status_code}: {message}")
+
+
+class TickerbotClient:
+    def __init__(self) -> None:
+        self.api_key = os.getenv("TICKERBOT_API_KEY", "").strip()
+        if not self.api_key:
+            logger.warning("TICKERBOT_API_KEY is missing from .env.")
+        self.headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        self._universe_cache: List[Dict[str, Any]] = []
+        self._universe_synced_at: float = 0.0
+        self._sec_facts_cache: Dict[str, Dict[str, Any]] = {}
+
+    async def _request(self, method: str, path: str, **kwargs) -> Dict[str, Any]:
+        if not self.api_key:
+            raise TickerbotError(401, "Missing TICKERBOT_API_KEY in server .env")
+        url = f"{TICKERBOT_BASE_URL}{path}"
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.request(method, url, headers=self.headers, **kwargs)
+
+        if resp.status_code == 401:
+            raise TickerbotError(401, "Invalid or missing Bearer token")
+        if resp.status_code == 402:
+            raise TickerbotError(402, "Tickerbot plan limit reached")
+        if resp.status_code == 404:
+            raise TickerbotError(404, "Unknown ticker or resource")
+        if resp.status_code == 429:
+            retry_after = resp.headers.get("Retry-After", "5")
+            raise TickerbotError(429, f"Rate limited; retry after {retry_after}s")
+        if resp.status_code >= 400:
+            raise TickerbotError(resp.status_code, resp.text[:200])
+
+        return resp.json()
+
+    @staticmethod
+    def _unwrap_item(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(payload.get("data"), dict):
+            return payload["data"]
+        return payload
+
+    @staticmethod
+    def _unwrap_list(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        for key in ("results", "data", "tickers", "bars"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return val
+        return []
+
+    async def health_check(self) -> Dict[str, Any]:
+        raw = await self._request("GET", "/v2/tickers/AAPL")
+        row = self._unwrap_item(raw)
+        return {
+            "status": "ok",
+            "ticker": "AAPL",
+            "name": row.get("name", "Apple Inc."),
+            "market_cap": row.get("market_cap"),
+        }
+
+    async def sync_universe(self, force: bool = False) -> List[Dict[str, Any]]:
+        if not force and self._universe_cache and (time.time() - self._universe_synced_at < 3600):
+            return self._universe_cache
+
+        all_items: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        try:
+            while True:
+                params: Dict[str, Any] = {"asset_class": "stocks", "limit": 1000}
+                if cursor:
+                    params["cursor"] = cursor
+                page = await self._request("GET", "/v2/tickers", params=params)
+                results = self._unwrap_list(page)
+                all_items.extend(results)
+                cursor = page.get("next_cursor")
+                if not cursor or len(all_items) >= 25000:
+                    break
+        except Exception as exc:
+            logger.warning("Tickerbot universe sync partial/failed (%s); falling back to SEC EDGAR.", exc)
+
+        if len(all_items) < 500:
+            try:
+                async with httpx.AsyncClient(timeout=12.0) as client:
+                    r = await client.get(
+                        "https://www.sec.gov/files/company_tickers_exchange.json",
+                        headers={"User-Agent": SEC_USER_AGENT},
+                    )
+                    if r.status_code == 200:
+                        sec_json = r.json()
+                        fields = sec_json.get("fields", [])
+                        rows = sec_json.get("data", [])
+                        idx = {f: i for i, f in enumerate(fields)}
+                        seen = {x.get("ticker", "").upper() for x in all_items}
+                        for row in rows:
+                            t = str(row[idx["ticker"]]).upper()
+                            if t and t not in seen:
+                                all_items.append({
+                                    "ticker": t,
+                                    "name": row[idx["name"]],
+                                    "exchange": row[idx.get("exchange", 3)] if "exchange" in idx else "US",
+                                    "cik": str(row[idx["cik"]]).zfill(10),
+                                    "asset_type": "CS",
+                                    "active": True,
+                                })
+                                seen.add(t)
+            except Exception as sec_exc:
+                logger.warning("SEC EDGAR universe fallback failed: %s", sec_exc)
+
+        self._universe_cache = [r for r in all_items if r.get("active", True)]
+        self._universe_synced_at = time.time()
+        logger.info("Universe synced: %d active securities.", len(self._universe_cache))
+        return self._universe_cache
+
+    async def search_tickers(self, query: str, limit: int = 15) -> List[Dict[str, Any]]:
+        q = query.strip()
+        if not q:
+            return []
+
+        remote_results: List[Dict[str, Any]] = []
+        try:
+            data = await self._request(
+                "GET",
+                "/v2/tickers",
+                params={"search": q[:64], "asset_class": "stocks", "limit": limit},
+            )
+            remote_results = self._unwrap_list(data)
+        except TickerbotError:
+            pass
+
+        if not self._universe_cache:
+            await self.sync_universe()
+
+        q_lower = q.lower()
+        exact_ticker, prefix_ticker, name_matches = [], [], []
+        seen = set()
+
+        for item in remote_results:
+            t = (item.get("ticker") or "").upper()
+            if t and t not in seen:
+                seen.add(t)
+                exact_ticker.append(item)
+
+        for item in self._universe_cache:
+            t = (item.get("ticker") or "").upper()
+            n = (item.get("name") or "").lower()
+            if not t or t in seen:
+                continue
+            if t.lower() == q_lower:
+                seen.add(t)
+                exact_ticker.append(item)
+            elif t.lower().startswith(q_lower):
+                seen.add(t)
+                prefix_ticker.append(item)
+            elif q_lower in n:
+                seen.add(t)
+                name_matches.append(item)
+            if len(exact_ticker) + len(prefix_ticker) + len(name_matches) >= limit * 2:
+                break
+
+        combined = (exact_ticker + prefix_ticker + name_matches)[:limit]
+
+        # Fall back to yf.Search if local/Tickerbot search returns few matches (e.g. ADRs/global)
+        if len(combined) < 5:
+            yf_hits = await asyncio.to_thread(_yf_search_sync, q, 8)
+            for item in yf_hits:
+                t = item["ticker"]
+                if t not in seen:
+                    seen.add(t)
+                    combined.append(item)
+
+        return combined[:limit]
+
+    async def get_ticker(self, ticker: str) -> Dict[str, Any]:
+        raw = await self._request("GET", f"/v2/tickers/{ticker.upper()}")
+        return self._unwrap_item(raw)
+
+    async def get_etf_holdings(self, ticker: str) -> Dict[str, Any]:
+        raw = await self._request("GET", f"/v2/tickers/{ticker.upper()}/holdings")
+        return self._unwrap_item(raw)
+
+    async def scan(self, where_sql: str, limit: int = 20, order: str = "market_cap") -> List[Dict[str, Any]]:
+        raw = await self._request(
+            "POST",
+            "/v2/scan",
+            json={"q": where_sql, "asset_class": ["stocks"], "order": order, "dir": "desc", "limit": limit},
+        )
+        return self._unwrap_list(raw)
+
+    async def resolve_cik_for_ticker(self, sym: str) -> Optional[str]:
+        sym_u = sym.upper()
+        if not self._universe_cache:
+            await self.sync_universe()
+        for item in self._universe_cache:
+            if (item.get("ticker") or "").upper() == sym_u and item.get("cik"):
+                return str(item["cik"]).zfill(10)
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(
+                    "https://www.sec.gov/files/company_tickers_exchange.json",
+                    headers={"User-Agent": SEC_USER_AGENT},
+                )
+                if r.status_code == 200:
+                    sec_json = r.json()
+                    idx = {f: i for i, f in enumerate(sec_json.get("fields", []))}
+                    for row in sec_json.get("data", []):
+                        if str(row[idx["ticker"]]).upper() == sym_u:
+                            return str(row[idx["cik"]]).zfill(10)
+        except Exception:
+            pass
+        return None
+
+    async def fetch_sec_xbrl_fallback(self, cik: Optional[str]) -> Dict[str, Any]:
+        if not cik:
+            return {}
+        cik10 = str(cik).strip().zfill(10)
+        if cik10 in self._sec_facts_cache:
+            return self._sec_facts_cache[cik10]
+
+        url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json"
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(url, headers={"User-Agent": SEC_USER_AGENT})
+                if r.status_code != 200:
+                    return {}
+                facts = r.json().get("facts", {}).get("us-gaap", {})
+        except Exception as exc:
+            logger.warning("SEC XBRL fetch failed for CIK %s: %s", cik10, exc)
+            return {}
+
+        def latest_usd(tags: List[str], annual_only: bool = False) -> Optional[float]:
+            for tag in tags:
+                node = facts.get(tag, {}).get("units", {}).get("USD", [])
+                if node:
+                    filtered = [x for x in node if x.get("val") is not None and (not annual_only or x.get("form") in ("10-K", "20-F", "40-F"))]
+                    if not filtered:
+                        filtered = [x for x in node if x.get("val") is not None]
+                    sorted_vals = sorted(filtered, key=lambda x: x.get("end", ""), reverse=True)
+                    if sorted_vals:
+                        return float(sorted_vals[0]["val"])
+            return None
+
+        fin_lease_cur = latest_usd(["FinanceLeaseLiabilityCurrent"]) or 0.0
+        fin_lease_non = latest_usd(["FinanceLeaseLiabilityNoncurrent", "CapitalLeaseObligations"]) or 0.0
+        extracted = {
+            "total_revenue": latest_usd([
+                "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "Revenues",
+                "SalesRevenueNet",
+            ], annual_only=True),
+            "interest_income": latest_usd([
+                "InvestmentIncomeInterest",
+                "InterestIncomeNonoperating",
+                "InterestAndDividendIncomeOperating",
+            ], annual_only=True),
+            "short_term_debt": latest_usd([
+                "ShortTermBorrowings",
+                "LongTermDebtCurrent",
+                "DebtCurrent",
+            ]),
+            "long_term_debt": latest_usd([
+                "LongTermDebtNoncurrent",
+                "LongTermDebt",
+            ]),
+            "finance_leases": fin_lease_cur + fin_lease_non,
+            "operating_leases": latest_usd(["OperatingLeaseLiability"]) or ((latest_usd(["OperatingLeaseLiabilityCurrent"]) or 0.0) + (latest_usd(["OperatingLeaseLiabilityNoncurrent"]) or 0.0)),
+            "cash": latest_usd([
+                "CashAndCashEquivalentsAtCarryingValue",
+                "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+            ]),
+            "short_term_investments": latest_usd([
+                "MarketableSecuritiesCurrent",
+                "ShortTermInvestments",
+                "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+            ]),
+        }
+        self._sec_facts_cache[cik10] = extracted
+        return extracted
+
+
+# ---------------------------------------------------------------------------
+# Whitepaper v1.0 Tier 3 Ethical, Defense, PAC & Geopolitical Engine
+# ---------------------------------------------------------------------------
+async def _usaspending_query(search_names: List[str], psc_require: List[List[str]]) -> float:
+    end_dt = datetime.date.today()
+    start_dt = end_dt - datetime.timedelta(days=365)
+    clean_terms = [n for n in dict.fromkeys(search_names) if n and len(n) >= 3]
+    if not clean_terms:
+        return 0.0
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                "https://api.usaspending.gov/api/v2/search/spending_by_award/",
+                json={
+                    "fields": ["Award ID", "Award Amount", "generated_internal_id"],
+                    "filters": {
+                        "recipient_search_text": clean_terms,
+                        "award_type_codes": ["A", "B", "C", "D"],
+                        "agencies": [{"type": "awarding", "tier": "toptier", "name": "Department of Defense"}],
+                        "time_period": [{"start_date": start_dt.isoformat(), "end_date": end_dt.isoformat(), "date_type": "action_date"}],
+                        "psc_codes": {"require": psc_require},
+                    },
+                    "limit": 100,
+                    "page": 1,
+                },
+            )
+            if resp.status_code == 200:
+                results = resp.json().get("results") or []
+                seen_ids = set()
+                total = 0.0
+                for r in results:
+                    gid = r.get("generated_internal_id") or r.get("Award ID")
+                    if gid and gid in seen_ids:
+                        continue
+                    if gid:
+                        seen_ids.add(gid)
+                    amt = float(r.get("Award Amount") or 0.0)
+                    if amt > 0:
+                        total += amt
+                return total
+    except Exception:
+        pass
+    return 0.0
+
+
+async def _check_openfec_pac(clean_name: str) -> Dict[str, Any]:
+    if len(clean_name) < 3:
+        return {"checked": False, "disbursements_usd": 0.0, "matched_pac": None}
+    api_key = OPENFEC_API_KEY or "DEMO_KEY"
+    min_date = (datetime.date.today() - datetime.timedelta(days=1461)).isoformat()
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            r = await client.get(
+                "https://api.open.fec.gov/v1/committees/",
+                params={"api_key": api_key, "q": clean_name, "per_page": 10},
+            )
+            if r.status_code != 200:
+                return {"checked": False, "disbursements_usd": 0.0, "matched_pac": None}
+            committees = [c.get("committee_id") for c in (r.json().get("results") or []) if c.get("committee_id")]
+            for cid in committees[:3]:
+                sb = await client.get(
+                    "https://api.open.fec.gov/v1/schedules/schedule_b/",
+                    params={"api_key": api_key, "committee_id": cid, "min_date": min_date, "per_page": 100},
+                )
+                if sb.status_code == 200:
+                    for row in (sb.json().get("results") or []):
+                        rcid = row.get("recipient_committee_id")
+                        amt = float(row.get("disbursement_amount") or 0.0)
+                        if rcid in EXCLUDED_PAC_FEC_IDS and amt > 0:
+                            return {"checked": True, "disbursements_usd": amt, "matched_pac": EXCLUDED_PAC_FEC_IDS[rcid]}
+            return {"checked": True, "disbursements_usd": 0.0, "matched_pac": None}
+    except Exception:
+        return {"checked": False, "disbursements_usd": 0.0, "matched_pac": None}
+
+
+async def _check_senate_lda(clean_name: str) -> Dict[str, Any]:
+    if len(clean_name) < 3:
+        return {"checked": False, "flagged": False, "matched_entity": None}
+    min_year = datetime.date.today().year - 4
+    headers = {"Authorization": f"Token {LDA_API_KEY}"} if LDA_API_KEY else {}
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            r = await client.get(
+                "https://lda.gov/api/v1/contributions/",
+                headers=headers,
+                params={"registrant_name": clean_name, "filing_year_after": min_year},
+            )
+            if r.status_code == 200:
+                for filing in (r.json().get("results") or []):
+                    for item in (filing.get("contribution_items") or []):
+                        payee = f"{item.get('payee_name', '')} {item.get('honoree_name', '')}".lower()
+                        for ent in EXCLUDED_LOBBYING_ENTITIES:
+                            if ent in payee:
+                                return {"checked": True, "flagged": True, "matched_entity": ent.title()}
+                return {"checked": True, "flagged": False, "matched_entity": None}
+    except Exception:
+        pass
+    return {"checked": False, "flagged": False, "matched_entity": None}
+
+
+async def run_tier3_screen(sym: str, company_name: str, total_revenue: Optional[float]) -> Dict[str, Any]:
+    name_lower = (company_name or "").lower()
+    clean_name = re.sub(r"\b(inc|corp|corporation|co|ltd|llc|plc|holdings)\b\.?", "", company_name or "", flags=re.I).strip()
+
+    geo_flag = GEOPOLITICAL_EXCLUSIONS.get(sym)
+    if not geo_flag:
+        for sub_kw, parent_sym in SUBSIDIARY_PARENT_HINTS.items():
+            if sub_kw in name_lower and parent_sym in GEOPOLITICAL_EXCLUSIONS:
+                geo_flag = GEOPOLITICAL_EXCLUSIONS[parent_sym]
+                break
+
+    sipri_match = any(kw in name_lower for kw in SIPRI_TOP_100_KEYWORDS)
+
+    search_names = list(USASPENDING_SUBSIDIARY_ALIASES.get(sym, []))
+    if company_name:
+        search_names.append(company_name)
+    if clean_name:
+        search_names.append(clean_name)
+
+    kinetic_dod_usd = 0.0
+    dual_use_dod_usd = 0.0
+    if search_names:
+        kinetic_dod_usd, dual_use_dod_usd = await asyncio.gather(
+            _usaspending_query(search_names, KINETIC_PSC_GROUPS),
+            _usaspending_query(search_names, DUAL_USE_PSC_CODES),
+        )
+
+    dod_ratio_pct = round((dual_use_dod_usd / total_revenue) * 100, 3) if (total_revenue and total_revenue > 0 and dual_use_dod_usd > 0) else 0.0
+
+    pac_res, lda_res = await asyncio.gather(
+        _check_openfec_pac(clean_name),
+        _check_senate_lda(clean_name),
+    )
+
+    return {
+        "sipri_match": sipri_match,
+        "kinetic_dod_usd": kinetic_dod_usd,
+        "dod_awards_usd": dual_use_dod_usd,
+        "dod_ratio_pct": dod_ratio_pct,
+        "pac_disbursements_4yr_usd": pac_res["disbursements_usd"],
+        "pac_matched_entity": pac_res["matched_pac"],
+        "pac_api_checked": pac_res["checked"],
+        "lda_flag": lda_res["flagged"],
+        "lda_matched_entity": lda_res["matched_entity"],
+        "lda_api_checked": lda_res["checked"],
+        "geopolitical_flag": geo_flag,
+    }
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App & Routes
+# ---------------------------------------------------------------------------
+app = FastAPI(title="AuditMAL — Shariah & Ethical Equity Screener")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+init_db()
+init_user_db()
+tb = TickerbotClient()
+
+
+@app.on_event("startup")
+async def startup_sync():
+    try:
+        await tb.sync_universe()
+    except Exception as exc:
+        logger.warning("Startup sync skipped: %s", exc)
+
+
+@app.get("/api/health")
+async def health():
+    tb_status = {"ok": False}
+    try:
+        tb_status = {"ok": True, **(await tb.health_check())}
+    except Exception as exc:
+        tb_status = {"ok": False, "detail": str(exc)}
+
+    ollama_ok = False
+    try:
+        base_ollama = OLLAMA_URL.rsplit("/api/", 1)[0]
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            r = await client.get(f"{base_ollama}/api/tags")
+            ollama_ok = r.status_code == 200
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "quarter": _current_quarter_key(),
+        "tickerbot": tb_status,
+        "yfinance": True,
+        "ollama_reachable": ollama_ok,
+        "ai_provider": _resolve_ai_provider(),
+    }
+
+
+@app.get("/api/health/tickerbot")
+async def health_tickerbot():
+    try:
+        return await tb.health_check()
+    except TickerbotError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+@app.get("/api/search")
+async def search_stocks(q: str = Query(..., min_length=1)):
+    try:
+        return {"results": await tb.search_tickers(q)}
+    except TickerbotError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+@app.get("/api/discovery")
+async def discovery_tab(cap: str = Query("large", pattern="^(large|mid|small)$")):
+    where_map = {
+        "large": "market_cap >= 10000000000",
+        "mid": "market_cap >= 2000000000 AND market_cap < 10000000000",
+        "small": "market_cap >= 300000000 AND market_cap < 2000000000",
+    }
+    try:
+        return {"results": await tb.scan(where_map[cap], limit=24)}
+    except TickerbotError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+@app.get("/api/stock/{ticker}/chart")
+async def stock_chart(ticker: str, tf: str = Query("1Y", pattern="^(1D|5D|1M|6M|YTD|1Y|5Y)$")):
+    sym = ticker.strip().upper()
+    bars = await _alpaca_chart_bars(sym, tf)
+    if not bars:
+        bars = await asyncio.to_thread(_yf_chart_bars, sym, tf)
+    return {"ticker": sym, "tf": tf, "bars": bars}
+
+
+@app.get("/api/stock/{ticker}")
+async def audit_stock(ticker: str, refresh: bool = Query(False)):
+    sym = ticker.strip().upper()
+
+    # 1. Live Quote & 36M Market Cap (cached 60s in SQLite unless refresh=true)
+    quote_data = None if refresh else get_cached_quote(sym, ttl_sec=60)
+    quote_cached = quote_data is not None
+
+    # 2. Quarterly Audit (cached per quarter in SQLite unless refresh=true)
+    audit_data = None if refresh else get_cached_audit(sym)
+    audit_cached = audit_data is not None
+
+    tb_row: Dict[str, Any] = {}
+    if not audit_cached:
+        try:
+            tb_row = await tb.get_ticker(sym)
+        except TickerbotError:
+            tb_row = {}
+
+    if not quote_cached:
+        need_fin = not audit_cached
+        quote_data = await asyncio.to_thread(_yf_fetch_quote_and_36m, sym, need_fin)
+        if quote_data.get("price") is not None or quote_data.get("bars"):
+            save_cached_quote(sym, quote_data)
+
+    if not audit_cached:
+        if not tb_row and not quote_data.get("company_name") and quote_data.get("price") is None:
+            raise HTTPException(status_code=404, detail=f"Ticker {sym} not found on Tickerbot or Yahoo Finance")
+
+        holdings = None
+        asset_type = tb_row.get("asset_type") or quote_data.get("asset_type") or "CS"
+        if asset_type == "ETF":
+            try:
+                holdings = await tb.get_etf_holdings(sym)
+            except TickerbotError:
+                pass
+
+        # Priority 1: USD-normalized yfinance statements -> Priority 2: Tickerbot -> Priority 3: SEC EDGAR XBRL
+        total_revenue = quote_data.get("total_revenue") or tb_row.get("revenue_ttm") or tb_row.get("revenue_fy") or tb_row.get("revenues")
+        tb_long_debt = tb_row.get("long_term_debt")
+        tb_short_debt = tb_row.get("short_term_debt") or tb_row.get("debt_current")
+        tb_debt = (tb_long_debt or 0.0) + (tb_short_debt or 0.0) if (tb_long_debt is not None and tb_short_debt is not None) else tb_row.get("total_debt")
+        total_debt = quote_data.get("total_debt") if quote_data.get("total_debt") is not None else tb_debt
+        cash_and_mkt = (
+            quote_data.get("cash_and_marketable")
+            if quote_data.get("cash_and_marketable") is not None
+            else (tb_row.get("cash_and_short_term_investments") or tb_row.get("cash_on_hand") or tb_row.get("cash_and_equivalents"))
+        )
+
+        non_op = tb_row.get("nonoperating_income_loss")
+        est_interest = quote_data.get("interest_income") if quote_data.get("interest_income") is not None else tb_row.get("interest_income")
+        if est_interest is None and non_op is not None and non_op > 0:
+            est_interest = non_op * 4
+
+        cik = tb_row.get("cik") or await tb.resolve_cik_for_ticker(sym)
+        # Whitepaper Hidden Interest Income Rule + ASC 842 Operating Lease Check via SEC EDGAR XBRL
+        need_xbrl_interest = (est_interest is None or est_interest == 0.0) and ((cash_and_mkt or 0) > 50_000_000)
+        operating_leases_excluded = 0.0
+        if total_revenue is None or total_debt is None or cash_and_mkt is None or need_xbrl_interest:
+            sec_data = await tb.fetch_sec_xbrl_fallback(cik)
+            if total_revenue is None:
+                total_revenue = sec_data.get("total_revenue")
+            if sec_data.get("short_term_debt") is not None or sec_data.get("long_term_debt") is not None:
+                xbrl_debt = (sec_data.get("short_term_debt") or 0.0) + (sec_data.get("long_term_debt") or 0.0) + (sec_data.get("finance_leases") or 0.0)
+                if total_debt is None or (sec_data.get("operating_leases") or 0.0) > 0:
+                    total_debt = xbrl_debt
+                    operating_leases_excluded = sec_data.get("operating_leases") or 0.0
+            if cash_and_mkt is None and (sec_data.get("cash") is not None or sec_data.get("short_term_investments") is not None):
+                cash_and_mkt = (sec_data.get("cash") or 0.0) + (sec_data.get("short_term_investments") or 0.0)
+            if (est_interest is None or est_interest == 0.0) and sec_data.get("interest_income") is not None:
+                est_interest = sec_data.get("interest_income")
+
+        if est_interest is None:
+            est_interest = 0.0
+
+        company_name = tb_row.get("name") or quote_data.get("company_name") or sym
+        sector_val = tb_row.get("sector") or quote_data.get("sector")
+        industry_val = tb_row.get("industry") or tb_row.get("sic_description") or quote_data.get("industry")
+        desc_val = tb_row.get("description") or quote_data.get("description")
+        media_flag = _evaluate_media_content_flag(sym, company_name, sector_val, industry_val, desc_val)
+        tier3_data = await run_tier3_screen(sym, company_name, total_revenue)
+        mkt_cap_36m_est = quote_data.get("market_cap_36m") or quote_data.get("market_cap_pit") or tb_row.get("market_cap")
+        prohibited_services = _detect_prohibited_services(
+            sym=sym,
+            company_name=company_name,
+            sector=sector_val,
+            industry=industry_val,
+            sic_code=tb_row.get("sic_code"),
+            sic_description=tb_row.get("sic_description"),
+            description=desc_val,
+            asset_type=asset_type,
+            media_flag=media_flag,
+            tier3_data=tier3_data,
+            total_revenue=total_revenue,
+            interest_income=est_interest,
+            total_debt=total_debt,
+            cash_and_mkt=cash_and_mkt,
+            mkt_cap_36m=mkt_cap_36m_est,
+        )
+
+        audit_data = {
+            "ticker": sym,
+            "company_name": company_name,
+            "exchange": tb_row.get("exchange") or quote_data.get("exchange") or "US",
+            "cik": cik,
+            "asset_type": asset_type,
+            "sector": sector_val,
+            "industry": industry_val,
+            "sic_code": tb_row.get("sic_code"),
+            "sic_description": tb_row.get("sic_description"),
+            "description": desc_val,
+            "media_content_flag": media_flag,
+            "prohibited_services": prohibited_services,
+            "total_revenue": total_revenue,
+            "interest_income": est_interest,
+            "total_debt": total_debt,
+            "operating_leases_excluded": operating_leases_excluded,
+            "cash_and_marketable": cash_and_mkt,
+            "shares_outstanding": tb_row.get("shares_outstanding") or tb_row.get("weighted_shares_outstanding") or quote_data.get("shares_outstanding"),
+            "dividend_ttm": tb_row.get("dividend_ttm") or quote_data.get("dividend_ttm"),
+            "sipri_match": tier3_data["sipri_match"],
+            "kinetic_dod_usd": tier3_data["kinetic_dod_usd"],
+            "dod_awards_usd": tier3_data["dod_awards_usd"],
+            "dod_ratio_pct": tier3_data["dod_ratio_pct"],
+            "pac_disbursements_4yr_usd": tier3_data["pac_disbursements_4yr_usd"],
+            "pac_matched_entity": tier3_data["pac_matched_entity"],
+            "pac_api_checked": tier3_data["pac_api_checked"],
+            "lda_flag": tier3_data["lda_flag"],
+            "lda_matched_entity": tier3_data["lda_matched_entity"],
+            "lda_api_checked": tier3_data["lda_api_checked"],
+            "geopolitical_flag": tier3_data["geopolitical_flag"],
+            "etf_holdings": holdings,
+            "quarter": _current_quarter_key(),
+        }
+        save_cached_audit(sym, audit_data)
+
+    # Merge live 60s quote + quarterly audit
+    mkt_cap_pit = quote_data.get("market_cap_pit") or tb_row.get("market_cap")
+    mkt_cap_36m = quote_data.get("market_cap_36m") or mkt_cap_pit
+
+    return {
+        **audit_data,
+        "price": quote_data.get("price"),
+        "previous_close": quote_data.get("previous_close"),
+        "open": quote_data.get("open"),
+        "day_low": quote_data.get("day_low"),
+        "day_high": quote_data.get("day_high"),
+        "fifty_two_week_low": quote_data.get("fifty_two_week_low"),
+        "fifty_two_week_high": quote_data.get("fifty_two_week_high"),
+        "volume": quote_data.get("volume"),
+        "day_change": quote_data.get("day_change"),
+        "change_1d_pct": quote_data.get("change_1d_pct"),
+        "market_cap_pit": mkt_cap_pit,
+        "market_cap_36m": mkt_cap_36m,
+        "bars": quote_data.get("bars") or [],
+        "quote_cached": quote_cached,
+        "from_cache": audit_cached,
+    }
+
+
+class ReviewRequest(BaseModel):
+    ticker: str
+    company_name: str
+    sector: str
+    industry: Optional[str] = None
+    description: Optional[str] = None
+    policy_mode: str = "STRICT"
+    overall_status: str
+    total_score: Optional[float] = None
+    impure_revenue_pct: Optional[float] = None
+    debt_ratio_pct: Optional[float] = None
+    cash_ratio_pct: Optional[float] = None
+    dod_ratio_pct: float = 0.0
+    sipri_match: bool = False
+    kinetic_dod_usd: float = 0.0
+    pac_disbursements_4yr_usd: float = 0.0
+    pac_api_checked: bool = False
+    lda_flag: bool = False
+    lda_api_checked: bool = False
+    geopolitical_reason: Optional[str] = None
+    hard_gate_reasons: List[str] = []
+
+
+def _scan_whitepaper_text_flags(req: ReviewRequest) -> Dict[str, Optional[str]]:
+    text = f"{req.company_name} | {req.sector} | {req.industry or ''} | {req.description or ''}".lower()
+    t1_borderline = None
+    if _GAMBLING_PORTRAYAL_RE.search(text):
+        t1_borderline = "Tier 1 Borderline Audit: Portrayals of gambling, simulated casinos, or loot-box wagering in business description."
+
+    t1_rules = [
+        (r"\b(commercial bank|regional bank|consumer lending|mortgage lending|credit card issuing|investment banking|brokerage|conventional insurance|reinsurance|property and casualty insurance|life insurance)\b", "Tier 1 Rule 1.2: Conventional Riba-based banking or commercial insurance in business description."),
+        (r"\b(brewery|breweries|distillery|distilleries|winery|wineries|alcoholic beverage|beer|wine|spirits|liquor)\b", "Tier 1 Rule 1.2: Alcohol / Khamr production or distribution in business description."),
+        (r"\b(sportsbook|lottery|lotteries|igaming|real-money gambling|online casino|land-based casino|casino resort|pari-mutuel)\b", "Tier 1 Rule 1.2: Real-money gambling / Maysir operations in business description."),
+        (r"\b(tobacco|cigarette|cigarettes|e-cigarette|vaping|recreational cannabis|marijuana)\b", "Tier 1 Rule 1.2: Tobacco, vaping, or recreational cannabis in business description."),
+        (r"\b(pork|swine|hog farming)\b", "Tier 1 Rule 1.2: Swine / non-halal meat operations in business description."),
+        (r"\b(adult entertainment|pornography|adult club|strip club|explicit sexual|erotic|prostitution|brothel|escort service|onlyfans)\b", "Tier 1 Rule 1.2: Adult media / explicit sexual content in business description."),
+    ]
+    t1_flag = None
+    for pat, msg in t1_rules:
+        if re.search(pat, text):
+            t1_flag = msg
+            break
+    if not t1_flag and not t1_borderline and re.search(r"\b(casino|casinos|gambling|betting|wagering)\b", text):
+        t1_flag = "Tier 1 Rule 1.2: Gambling / Maysir operations in business description."
+
+    media_entry = _evaluate_media_content_flag(req.ticker.upper(), req.company_name, req.sector, req.industry, req.description)
+    if media_entry:
+        if media_entry["type"] == "HARD_FAIL" and not t1_flag:
+            t1_flag = media_entry["reason"]
+        elif media_entry["type"] == "BORDERLINE" and not t1_borderline:
+            t1_borderline = media_entry["reason"]
+
+    t3_rules = [
+        (r"\b(missiles|munitions|ordnance|ammunition|armored vehicle|fighter jet|combat aircraft|military drone|weapons system|defense contractor|nuclear weapons)\b", "Tier 3 Rule 3.1a: Kinetic weapons / defense systems in business description (0% tolerance)."),
+        (r"\b(occupied territories|west bank settlement|military targeting|biometric surveillance)\b", "Tier 3 Geopolitical Screen: Conflict-zone surveillance or settlement complicity."),
+    ]
+    t3_flag = None
+    for pat, msg in t3_rules:
+        if re.search(pat, text):
+            t3_flag = msg
+            break
+    return {"t1_flag": t1_flag, "t1_borderline": t1_borderline, "t3_flag": t3_flag}
+
+
+def _deterministic_review_dict(req: ReviewRequest, provider: str = "DETERMINISTIC_TEMPLATE_FALLBACK") -> Dict[str, Any]:
+    text_flags = _scan_whitepaper_text_flags(req)
+    t1_qual_flag = text_flags["t1_flag"]
+    t1_borderline_flag = None if t1_qual_flag else text_flags["t1_borderline"]
+    ai_geo_flag = req.geopolitical_reason or text_flags["t3_flag"]
+
+    hard_fail_t3 = bool(
+        req.sipri_match
+        or req.kinetic_dod_usd > 0
+        or req.dod_ratio_pct >= 1.0
+        or req.pac_disbursements_4yr_usd > 0
+        or req.lda_flag
+        or ai_geo_flag
+    )
+    if hard_fail_t3:
+        defense_score = 0.0
+        pac_geo_score = 0.0
+        ethics_score = 0.0
+        t3_status = "FAIL"
+    else:
+        defense_score = round(max(0.0, 15.0 - req.dod_ratio_pct * 15.0), 1)
+        pac_geo_score = 15.0
+        ethics_score = round(defense_score + pac_geo_score, 1)
+        t3_status = "PASS"
+
+    if (req.overall_status == "DOUBTFUL_AUDIT_REQUIRED" or t1_borderline_flag) and not t1_qual_flag and not hard_fail_t3:
+        summary_msg = (
+            f"{req.company_name} ({req.ticker}) is flagged for borderline manual review: {t1_borderline_flag.rstrip('.')}."
+            if t1_borderline_flag
+            else f"{req.company_name} ({req.ticker}) cannot be fully scored right now because some of its required balance-sheet or revenue figures are missing from the latest filings, so it is flagged for manual review."
+        )
+        return {
+            "summaryText": summary_msg,
+            "tier1Verdict": t1_borderline_flag or "Pending XBRL verification",
+            "tier2Verdict": "Missing balance-sheet fields" if req.debt_ratio_pct is None else f"{req.debt_ratio_pct:.2f}% debt | {req.cash_ratio_pct:.2f}% cash",
+            "tier3Verdict": f"DoD {req.dod_ratio_pct:.2f}% | Geo: {'Flagged' if ai_geo_flag else 'Clear'}",
+            "ethicsScore": ethics_score,
+            "defenseScore": defense_score,
+            "pacGeoScore": pac_geo_score,
+            "tier3Status": t3_status,
+            "ethicsHardGate": hard_fail_t3,
+            "aiGeopoliticalFlag": ai_geo_flag,
+            "tier1QualitativeFlag": t1_qual_flag,
+            "tier1BorderlineFlag": t1_borderline_flag,
+            "provider": provider,
+            "cached": False,
+        }
+
+    t1_failed = bool(t1_qual_flag) or any("Tier 1" in r for r in req.hard_gate_reasons)
+    t1_reason = (t1_qual_flag or "its primary business or non-permissible revenue exceeds the 5% Shariah limit").rstrip(".")
+    if t1_failed:
+        t1_txt = f"{req.company_name} ({req.ticker}) does not pass the core business screen because of {t1_reason}."
+    elif req.impure_revenue_pct is not None:
+        t1_txt = f"{req.company_name} ({req.ticker}) operates in a permissible {req.sector} business, with {req.impure_revenue_pct:.2f}% of revenue coming from interest or incidental non-permissible sources (under the 5% limit)."
+    else:
+        t1_txt = f"{req.company_name} ({req.ticker}) operates in {req.sector}, though its exact interest-income breakdown is still pending verification."
+
+    if req.debt_ratio_pct is not None and req.cash_ratio_pct is not None:
+        if req.debt_ratio_pct < 30.0 and req.cash_ratio_pct < 30.0:
+            t2_txt = f"Its balance sheet is healthy, with debt at {req.debt_ratio_pct:.2f}% and cash reserves at {req.cash_ratio_pct:.2f}% of its 36-month average market cap (both below the 30% cap)."
+        else:
+            t2_txt = f"However, its balance sheet breaches the 30% Shariah cap, with debt at {req.debt_ratio_pct:.2f}% and cash reserves at {req.cash_ratio_pct:.2f}% of its 36-month average market cap."
+    else:
+        t2_txt = "Balance-sheet debt and cash ratios could not be verified from the available filing data."
+
+    if req.hard_gate_reasons or hard_fail_t3 or t1_failed:
+        reason_str = (ai_geo_flag or t1_qual_flag or (req.hard_gate_reasons[0] if req.hard_gate_reasons else "a whitepaper hard-gate rule")).rstrip(".")
+        t3_txt = f"Because of {reason_str}, the stock is marked non-compliant with a score of 0 out of 100."
+    else:
+        t3_txt = f"It also clears the ethical and geopolitical screen ({ethics_score:.1f}/30), giving it an overall compliance score of {(req.total_score or 0):.1f} out of 100."
+
+    return {
+        "summaryText": f"{t1_txt} {t2_txt} {t3_txt}",
+        "tier1Verdict": t1_qual_flag or (f"{req.impure_revenue_pct:.2f}% impure" if req.impure_revenue_pct is not None else "N/A"),
+        "tier2Verdict": f"{req.debt_ratio_pct:.2f}% debt | {req.cash_ratio_pct:.2f}% cash" if req.debt_ratio_pct is not None else "N/A",
+        "tier3Verdict": ai_geo_flag or f"Ethics {ethics_score:.1f}/30 (DoD {req.dod_ratio_pct:.2f}%)",
+        "ethicsScore": ethics_score,
+        "defenseScore": defense_score,
+        "pacGeoScore": pac_geo_score,
+        "tier3Status": t3_status,
+        "ethicsHardGate": hard_fail_t3,
+        "aiGeopoliticalFlag": ai_geo_flag,
+        "tier1QualitativeFlag": t1_qual_flag,
+        "tier1BorderlineFlag": t1_borderline_flag,
+        "provider": provider,
+        "cached": False,
+    }
+
+
+def _resolve_ai_provider() -> str:
+    if AI_PROVIDER in ("gemini", "ollama"):
+        return AI_PROVIDER
+    return "gemini" if GEMINI_API_KEY else "ollama"
+
+
+def _parse_ai_review_payload(parsed: Dict[str, Any], req: ReviewRequest, provider_label: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("summaryText"), str) or len(parsed["summaryText"].strip()) <= 20:
+        return None
+    det = _deterministic_review_dict(req, provider=provider_label)
+
+    ai_geo = parsed.get("aiGeopoliticalFlag")
+    ai_geo_clean = ai_geo.strip() if isinstance(ai_geo, str) and ai_geo.strip() and ai_geo.strip().lower() not in ("null", "none", "n/a", "clear") else None
+    t1_qual = parsed.get("tier1QualitativeFlag")
+    t1_qual_clean = t1_qual.strip() if isinstance(t1_qual, str) and t1_qual.strip() and t1_qual.strip().lower() not in ("null", "none", "n/a", "clear") else None
+    t1_border = parsed.get("tier1BorderlineFlag")
+    t1_border_clean = t1_border.strip() if isinstance(t1_border, str) and t1_border.strip() and t1_border.strip().lower() not in ("null", "none", "n/a", "clear") else None
+
+    # Combine deterministic flags with AI-detected flags (deterministic hard gates can never be softened)
+    final_geo_flag = det["aiGeopoliticalFlag"] or ai_geo_clean
+    final_t1_flag = det["tier1QualitativeFlag"] or t1_qual_clean
+    final_t1_borderline = None if final_t1_flag else (det.get("tier1BorderlineFlag") or t1_border_clean)
+    hard_gate = bool(det["ethicsHardGate"] or parsed.get("ethicsHardGate") or final_geo_flag)
+
+    if hard_gate:
+        defense_score = 0.0
+        pac_geo_score = 0.0
+        ethics_score = 0.0
+        t3_status = "FAIL"
+    else:
+        raw_def = _safe_float(parsed.get("defenseScore"))
+        raw_pac = _safe_float(parsed.get("pacGeoScore"))
+        raw_eth = _safe_float(parsed.get("ethicsScore"))
+        defense_score = round(max(0.0, min(15.0, raw_def if raw_def is not None else det["defenseScore"])), 1)
+        pac_geo_score = round(max(0.0, min(15.0, raw_pac if raw_pac is not None else det["pacGeoScore"])), 1)
+        ethics_score = round(max(0.0, min(30.0, raw_eth if raw_eth is not None else (defense_score + pac_geo_score))), 1)
+        t3_status = "FAIL" if str(parsed.get("tier3Status", "")).upper() == "FAIL" else "PASS"
+
+    return {
+        "summaryText": parsed["summaryText"].strip(),
+        "tier1Verdict": str(parsed.get("tier1Verdict") or det["tier1Verdict"]),
+        "tier2Verdict": str(parsed.get("tier2Verdict") or det["tier2Verdict"]),
+        "tier3Verdict": str(parsed.get("tier3Verdict") or det["tier3Verdict"]),
+        "ethicsScore": ethics_score,
+        "defenseScore": defense_score,
+        "pacGeoScore": pac_geo_score,
+        "tier3Status": t3_status,
+        "ethicsHardGate": hard_gate,
+        "aiGeopoliticalFlag": final_geo_flag,
+        "tier1QualitativeFlag": final_t1_flag,
+        "tier1BorderlineFlag": final_t1_borderline,
+        "provider": provider_label,
+        "cached": False,
+    }
+
+
+@app.post("/api/review")
+async def generate_analyst_review(req: ReviewRequest, refresh: bool = Query(False)):
+    cache_key = f"{req.ticker.upper()}_{req.policy_mode}_{req.overall_status}_{_current_quarter_key()}_{CACHE_VERSION}"
+    cached = None if refresh else get_cached_review(cache_key)
+    if cached:
+        return cached
+
+    compact_context = {
+        "ticker": req.ticker,
+        "company_name": req.company_name,
+        "sector": req.sector,
+        "industry": req.industry,
+        "description": (req.description or "")[:700],
+        "policy_mode": req.policy_mode,
+        "overall_status": req.overall_status,
+        "total_score": req.total_score,
+        "impure_revenue_pct": req.impure_revenue_pct,
+        "debt_ratio_pct": req.debt_ratio_pct,
+        "cash_ratio_pct": req.cash_ratio_pct,
+        "dod_ratio_pct": req.dod_ratio_pct,
+        "sipri_match": req.sipri_match,
+        "kinetic_dod_usd": req.kinetic_dod_usd,
+        "pac_disbursements_4yr_usd": req.pac_disbursements_4yr_usd,
+        "lda_flag": req.lda_flag,
+        "geopolitical_reason": req.geopolitical_reason,
+        "hard_gate_reasons": req.hard_gate_reasons,
+    }
+
+    prompt = (
+        "You are AuditMAL, an Islamic & Ethical Equity Screening Analyst enforcing the Shariah & Ethical Equity Screening Methodology Whitepaper (v1.0).\n"
+        "Evaluate the company in DATA strictly against the whitepaper, inspecting BOTH the business description AND the company's known flagship products, franchises, and content catalog:\n"
+        "- Tier 1 Hard Fail (0% core tolerance -> tier1QualitativeFlag): Set tier1QualitativeFlag to a concise factual reason if the company or its flagship products/franchises involve explicit adult media, pornography, strip clubs, prostitution, graphic sexual themes (e.g. Grand Theft Auto / Rockstar), conventional banking/lending, commercial insurance, alcohol, REAL-MONEY gambling/casinos/sportsbooks, tobacco/vaping/cannabis, pork, or kinetic weapons; otherwise null. Do NOT set tier1QualitativeFlag for simulated gambling, loot boxes, or in-game casino minigames.\n"
+        "- Tier 1 Borderline Content (tier1BorderlineFlag): Set tier1BorderlineFlag to a concise factual reason if the company's products feature portrayals of gambling, simulated casinos, casino minigames, loot boxes, gacha mechanics, or virtual wagering WITHOUT real-money payouts or explicit adult media; otherwise null.\n"
+        "- Tier 3 Ethics & Geopolitical Score (0 to 30 total = defenseScore 0-15 + pacGeoScore 0-15):\n"
+        "  * Rule 3.1a: 0% tolerance for kinetic weapons/munitions/SIPRI arms producers (sets ethicsHardGate=true, ethicsScore=0).\n"
+        "  * Rule 3.1b: <1.0% cap for dual-use military cloud/AI/surveillance; if conflict-zone surveillance/occupation complicity (e.g. Project Nimbus, occupied territory settlements, UFLPA forced labor) or anti-Islamic PAC/lobbying (Rule 3.2) applies, set ethicsHardGate=true, ethicsScore=0, and set aiGeopoliticalFlag to a concise factual reason.\n"
+        "  * Otherwise score defenseScore (0-15) and pacGeoScore (0-15) objectively and set aiGeopoliticalFlag=null.\n"
+        "- Write summaryText as 2–3 clear, natural sentences in plain, everyday English explaining what the company does, whether it passes, fails, or is borderline under Shariah/ethical screening and why, using ONLY the exact numbers in DATA (avoid robotic shorthand like 'Tier 1/2/3' or code-like brackets).\n"
+        'Return ONLY valid JSON with exact keys: "summaryText", "tier1Verdict", "tier2Verdict", "tier3Verdict", "ethicsScore", "defenseScore", "pacGeoScore", "tier3Status", "ethicsHardGate", "aiGeopoliticalFlag", "tier1QualitativeFlag", "tier1BorderlineFlag".\n\n'
+        f"DATA:\n{json.dumps(compact_context)}"
+    )
+
+    provider_choice = _resolve_ai_provider()
+
+    if provider_choice == "gemini" and GEMINI_API_KEY:
+        deprecated_models = {"gemini-2.5-flash", "gemini-2.5-flash-lite"}
+        model_candidates = []
+        for m in (GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash"):
+            if m and m not in deprecated_models and m not in model_candidates:
+                model_candidates.append(m)
+        for model_name in model_candidates:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                async with httpx.AsyncClient(timeout=12.0) as client:
+                    resp = await client.post(
+                        url,
+                        headers={"x-goog-api-key": GEMINI_API_KEY},
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+                        },
+                    )
+                if resp.status_code == 200:
+                    candidates = resp.json().get("candidates") or []
+                    raw_text = candidates[0]["content"]["parts"][0]["text"].strip()
+                    if raw_text.startswith("```"):
+                        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.S).strip()
+                    result = _parse_ai_review_payload(json.loads(raw_text), req, f"GEMINI ({model_name})")
+                    if result:
+                        save_cached_review(cache_key, result)
+                        return result
+                else:
+                    logger.warning("Gemini model %s returned HTTP %s: %s", model_name, resp.status_code, resp.text[:200])
+            except Exception as exc:
+                logger.warning("Gemini model %s failed (%s); trying next model.", model_name, exc)
+
+    if provider_choice == "ollama" or not GEMINI_API_KEY:
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(
+                    OLLAMA_URL,
+                    json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False, "format": "json"},
+                )
+            if resp.status_code == 200:
+                parsed = json.loads(resp.json().get("response", "{}"))
+                result = _parse_ai_review_payload(parsed, req, f"OLLAMA_LOCAL ({OLLAMA_MODEL})")
+                if result:
+                    save_cached_review(cache_key, result)
+                    return result
+        except Exception as exc:
+            logger.info("Ollama unavailable (%s); using deterministic grounded fallback.", exc)
+
+    return _deterministic_review_dict(req)
+
+
+
+# ---------------------------------------------------------------------------
+# Portfolio Holdings Tracking, Live P&L & Combined Tathir Purification
+# ---------------------------------------------------------------------------
+class HoldingUpsertRequest(BaseModel):
+    ticker: str
+    shares: float
+    avg_cost: float
+    dividends_received: float = 0.0
+
+
+_SERVER_PROHIBITED_RE = re.compile(
+    r"\b(bank|bancorp|bancshares|banking|credit union|credit services|mortgage finance|"
+    r"investment banking|brokerage|capital markets|asset management|financial services|"
+    r"insurance|reinsurance|breweries|brewers|distillers|winery|wineries|liquor|spirits|"
+    r"casino|casinos|gambling|sportsbook|lottery|igaming|wagering|tobacco|cigarette|vaping|"
+    r"cannabis|marijuana|aerospace & defense|defense contractor|munitions|ordnance|swine|pork)\b",
+    re.I,
+)
+
+
+def _evaluate_holding_snapshot(stock: Dict[str, Any], policy_mode: str = "STRICT") -> Dict[str, Any]:
+    rev = stock.get("total_revenue")
+    int_inc = stock.get("interest_income") or 0.0
+    dod_usd = stock.get("dod_awards_usd") or 0.0
+    dod_ratio = stock.get("dod_ratio_pct") or 0.0
+    impure_num = int_inc + (dod_usd if dod_usd > 0 and dod_ratio < 1.0 else 0.0)
+    impure_pct = round((impure_num / rev) * 100.0, 2) if (rev and rev > 0) else None
+
+    mc36 = stock.get("market_cap_36m") or stock.get("market_cap_pit")
+    debt = stock.get("total_debt")
+    cash = stock.get("cash_and_marketable")
+    debt_pct = round((debt / mc36) * 100.0, 2) if (mc36 and mc36 > 0 and debt is not None) else None
+    cash_pct = round((cash / mc36) * 100.0, 2) if (mc36 and mc36 > 0 and cash is not None) else None
+
+    haystack = " | ".join(
+        str(stock.get(k) or "")
+        for k in ("company_name", "sector", "industry", "sic_description")
+    )
+    media_flag = stock.get("media_content_flag") or _evaluate_media_content_flag(
+        str(stock.get("ticker") or "").upper(),
+        stock.get("company_name"),
+        stock.get("sector"),
+        stock.get("industry"),
+        stock.get("description"),
+    )
+    prohibited_svcs = stock.get("prohibited_services") or []
+    t1_registry_hard_fail = any(s.get("tier") == "Tier 1" and s.get("severity") == "HARD_FAIL" for s in prohibited_svcs)
+    prohibited_sector = (
+        bool(_SERVER_PROHIBITED_RE.search(haystack))
+        or stock.get("asset_type") == "PFD"
+        or (media_flag is not None and media_flag.get("type") == "HARD_FAIL")
+        or t1_registry_hard_fail
+    )
+
+    geo_flag = stock.get("geopolitical_flag")
+    geo_triggers = bool(geo_flag and (policy_mode == "STRICT" or geo_flag.get("mode", "ALL") != "STRICT"))
+    t3_fail = bool(
+        geo_triggers
+        or stock.get("sipri_match")
+        or (stock.get("kinetic_dod_usd") or 0.0) > 0
+        or dod_ratio >= 1.0
+        or (stock.get("pac_disbursements_4yr_usd") or 0.0) > 0
+        or stock.get("lda_flag")
+    )
+    t1_fail = prohibited_sector or (impure_pct is not None and impure_pct >= 5.0)
+    t2_fail = (debt_pct is not None and debt_pct >= 30.0) or (cash_pct is not None and cash_pct >= 30.0)
+    is_borderline_media = media_flag is not None and media_flag.get("type") == "BORDERLINE"
+
+    if t1_fail or t2_fail or t3_fail:
+        status = "NON_COMPLIANT"
+    elif is_borderline_media or impure_pct is None or debt_pct is None or cash_pct is None:
+        status = "DOUBTFUL_AUDIT_REQUIRED"
+    elif impure_pct > 0:
+        status = "COMPLIANT_WITH_PURIFICATION"
+    else:
+        status = "COMPLIANT"
+
+    return {
+        "status": status,
+        "impure_revenue_pct": impure_pct,
+        "debt_ratio_pct": debt_pct,
+        "cash_ratio_pct": cash_pct,
+    }
+
+
+async def _build_portfolio_summary() -> Dict[str, Any]:
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT ticker, shares, avg_cost, dividends_received, updated_at FROM portfolio_holdings ORDER BY ticker ASC"
+        ).fetchall()
+
+    holdings_out: List[Dict[str, Any]] = []
+    total_value = 0.0
+    total_cost = 0.0
+    compliant_value = 0.0
+    total_dividends = 0.0
+    total_tathir_due = 0.0
+
+    for ticker, shares, avg_cost, dividends_received, updated_at in rows:
+        sym = ticker.upper()
+        try:
+            stock = await audit_stock(sym, refresh=False)
+        except Exception as exc:
+            logger.warning("Portfolio lookup failed for %s: %s", sym, exc)
+            stock = {"ticker": sym, "company_name": sym, "price": avg_cost}
+
+        price = _safe_float(stock.get("price"))
+        if price is None:
+            price = avg_cost
+        market_value = round(shares * price, 2)
+        cost_basis = round(shares * avg_cost, 2)
+        pnl = round(market_value - cost_basis, 2)
+        pnl_pct = round((pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
+
+        snap = _evaluate_holding_snapshot(stock)
+        impure_pct = snap["impure_revenue_pct"]
+        tathir_due = round(dividends_received * ((impure_pct or 0.0) / 100.0), 2)
+
+        total_value += market_value
+        total_cost += cost_basis
+        total_dividends += dividends_received
+        total_tathir_due += tathir_due
+        if snap["status"].startswith("COMPLIANT"):
+            compliant_value += market_value
+
+        holdings_out.append({
+            "ticker": sym,
+            "company_name": stock.get("company_name") or sym,
+            "shares": shares,
+            "avg_cost": avg_cost,
+            "current_price": price,
+            "market_value": market_value,
+            "cost_basis": cost_basis,
+            "unrealized_pnl": pnl,
+            "unrealized_pnl_pct": pnl_pct,
+            "dividends_received": dividends_received,
+            "impure_revenue_pct": impure_pct,
+            "tathir_due": tathir_due,
+            "compliance_status": snap["status"],
+            "updated_at": updated_at,
+        })
+
+    total_value = round(total_value, 2)
+    total_cost = round(total_cost, 2)
+    total_pnl = round(total_value - total_cost, 2)
+    total_pnl_pct = round((total_pnl / total_cost) * 100.0, 2) if total_cost > 0 else 0.0
+    compliant_weight_pct = round((compliant_value / total_value) * 100.0, 1) if total_value > 0 else 0.0
+
+    return {
+        "holdings": holdings_out,
+        "summary": {
+            "count": len(holdings_out),
+            "total_value": total_value,
+            "total_cost": total_cost,
+            "total_pnl": total_pnl,
+            "total_pnl_pct": total_pnl_pct,
+            "compliant_weight_pct": compliant_weight_pct,
+            "total_dividends_received": round(total_dividends, 2),
+            "total_tathir_due": round(total_tathir_due, 2),
+        },
+    }
+
+
+@app.get("/api/portfolio")
+async def get_portfolio():
+    return await _build_portfolio_summary()
+
+
+@app.post("/api/portfolio/holdings")
+async def upsert_portfolio_holding(req: HoldingUpsertRequest):
+    sym = req.ticker.strip().upper()
+    if not sym:
+        raise HTTPException(status_code=400, detail="Ticker symbol is required")
+    if req.shares <= 0 or req.avg_cost < 0 or req.dividends_received < 0:
+        raise HTTPException(status_code=400, detail="Shares must be > 0 and cost/dividends >= 0")
+
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO portfolio_holdings (ticker, shares, avg_cost, dividends_received, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(ticker) DO UPDATE SET
+                shares = excluded.shares,
+                avg_cost = excluded.avg_cost,
+                dividends_received = excluded.dividends_received,
+                updated_at = excluded.updated_at
+            """,
+            (sym, req.shares, req.avg_cost, req.dividends_received, time.time()),
+        )
+    return await _build_portfolio_summary()
+
+
+@app.delete("/api/portfolio/holdings/{ticker}")
+async def delete_portfolio_holding(ticker: str):
+    sym = ticker.strip().upper()
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute("DELETE FROM portfolio_holdings WHERE ticker = ?", (sym,))
+    return await _build_portfolio_summary()
+
+
+APPROVED_CANDIDATES_STRICT = ["HIMS", "AMD", "SMCI", "ACLS", "TSM", "ENPH", "SNPS", "CDNS"]
+APPROVED_CANDIDATES_STANDARD = ["AMD", "TSM", "NVDA", "AAPL", "HIMS", "SMCI", "ACLS", "ENPH"]
+
+
+@app.get("/api/approved")
+async def get_approved_stocks(mode: str = Query("STRICT", pattern="^(STRICT|STANDARD)$")):
+    candidates = APPROVED_CANDIDATES_STANDARD if mode == "STANDARD" else APPROVED_CANDIDATES_STRICT
+
+    async def _screen_one(sym: str) -> Optional[Dict[str, Any]]:
+        try:
+            stock = await audit_stock(sym, refresh=False)
+        except Exception as exc:
+            logger.warning("Approved list lookup failed for %s: %s", sym, exc)
+            return None
+        snap = _evaluate_holding_snapshot(stock, policy_mode=mode)
+        if not snap["status"].startswith("COMPLIANT"):
+            return None
+        impure_pct = snap["impure_revenue_pct"] or 0.0
+        debt_pct = snap["debt_ratio_pct"] or 0.0
+        cash_pct = snap["cash_ratio_pct"] or 0.0
+        dod_ratio = stock.get("dod_ratio_pct") or 0.0
+        t1_score = 15.0 + max(0.0, 20.0 * (1.0 - impure_pct / 5.0))
+        t2_score = 17.5 * (1.0 - debt_pct / 30.0) + 17.5 * (1.0 - cash_pct / 30.0)
+        geo = stock.get("geopolitical_flag")
+        strict_only_deduction = 8.0 if (mode == "STANDARD" and geo and geo.get("mode") == "STRICT") else 0.0
+        t3_score = max(0.0, 30.0 - dod_ratio * 15.0 - strict_only_deduction)
+        total_score = round(min(100.0, t1_score + t2_score + t3_score), 1)
+        return {
+            "ticker": stock.get("ticker", sym),
+            "company_name": stock.get("company_name") or sym,
+            "sector": stock.get("sector") or "Public Equity",
+            "price": _safe_float(stock.get("price")),
+            "change_1d_pct": _safe_float(stock.get("change_1d_pct")),
+            "compliance_status": snap["status"],
+            "total_score": total_score,
+            "impure_revenue_pct": snap["impure_revenue_pct"],
+        }
+
+    results = await asyncio.gather(*[_screen_one(s) for s in candidates])
+    approved = [r for r in results if r is not None]
+    return {"results": approved, "mode": mode}
+
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AuditMAL — Private-Wealth Shariah &amp; Ethical Equity Screener</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="shortcut icon" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600;8..60,700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    :root { color-scheme: dark; }
+    body { background-color: #080B09; color: #E7EFEA; font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; overflow-x: hidden; }
+    .font-luxury { font-family: 'Source Serif 4', Georgia, 'Times New Roman', serif; letter-spacing: -0.01em; }
+    .font-tabular { font-variant-numeric: tabular-nums; font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace; }
+    @keyframes fadeSlide { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes blinkCaret { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
+    .anim-fade { animation: fadeSlide 0.3s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .tw-caret { display: inline-block; width: 2px; height: 1.05em; background: #D4AF37; margin-left: 4px; vertical-align: middle; animation: blinkCaret 0.9s steps(1) infinite; }
+    .gauge-ring { transition: stroke-dashoffset 0.85s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.3s ease; }
+    .tier-bar { transition: width 0.7s cubic-bezier(0.22, 1, 0.36, 1); }
+    .verdict-rim {
+      background: linear-gradient(135deg, #D4AF37 0%, #B8962E 22%, #10B981 62%, #064E3B 100%);
+      padding: 1.5px;
+      border-radius: 1.25rem;
+      box-shadow: 0 0 28px rgba(212, 175, 55, 0.14), 0 0 46px rgba(16, 185, 129, 0.11), 0 18px 40px rgba(0, 0, 0, 0.55);
+    }
+    .verdict-inner {
+      background:
+        radial-gradient(120% 85% at 0% 0%, rgba(212, 175, 55, 0.08) 0%, transparent 55%),
+        radial-gradient(100% 80% at 100% 100%, rgba(16, 185, 129, 0.09) 0%, transparent 55%),
+        #0F1612;
+      border-radius: calc(1.25rem - 1.5px);
+    }
+    .obsidian-card {
+      background: linear-gradient(155deg, rgba(16, 46, 35, 0.52) 0%, rgba(12, 20, 16, 0.94) 55%, rgba(8, 12, 10, 0.98) 100%);
+      border: 1px solid rgba(16, 185, 129, 0.22);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(212, 175, 55, 0.1);
+    }
+    .obsidian-card-gold {
+      background: linear-gradient(145deg, rgba(180, 130, 30, 0.16) 0%, rgba(16, 36, 28, 0.88) 45%, rgba(9, 14, 11, 0.98) 100%);
+      border: 1px solid rgba(212, 175, 55, 0.34);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(243, 220, 139, 0.18);
+    }
+    .card-teal-grad {
+      background: linear-gradient(150deg, rgba(13, 148, 136, 0.2) 0%, rgba(11, 27, 25, 0.92) 48%, rgba(8, 12, 11, 0.98) 100%);
+      border: 1px solid rgba(45, 212, 191, 0.26);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(45, 212, 191, 0.16);
+    }
+    .card-sapphire-grad {
+      background: linear-gradient(150deg, rgba(37, 99, 235, 0.18) 0%, rgba(15, 25, 38, 0.92) 46%, rgba(9, 13, 16, 0.98) 100%);
+      border: 1px solid rgba(96, 165, 250, 0.26);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(147, 197, 253, 0.14);
+    }
+    .card-amber-grad {
+      background: linear-gradient(145deg, rgba(217, 119, 6, 0.22) 0%, rgba(28, 24, 14, 0.92) 46%, rgba(10, 13, 11, 0.98) 100%);
+      border: 1px solid rgba(245, 158, 11, 0.34);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(251, 191, 36, 0.18);
+    }
+    .card-crimson-grad {
+      background: linear-gradient(150deg, rgba(185, 28, 28, 0.22) 0%, rgba(26, 16, 18, 0.93) 42%, rgba(9, 13, 11, 0.98) 100%);
+      border: 1px solid rgba(212, 175, 55, 0.34);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(248, 113, 113, 0.22);
+    }
+    .gold-text-grad {
+      background: linear-gradient(135deg, #F7E7A9 0%, #D4AF37 52%, #B58922 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .tile-hover {
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), border-color 240ms ease, box-shadow 260ms ease, background-color 240ms ease;
+      will-change: transform;
+    }
+    .tile-hover:hover {
+      transform: translateY(-3px);
+      border-color: rgba(212, 175, 55, 0.58) !important;
+      box-shadow: 0 18px 38px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(212, 175, 55, 0.28), 0 0 28px rgba(16, 185, 129, 0.16);
+    }
+    @keyframes live-blink {
+      0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.85), 0 0 10px rgba(239, 68, 68, 0.9); }
+      50% { opacity: 0.45; transform: scale(0.92); box-shadow: 0 0 0 7px rgba(239, 68, 68, 0), 0 0 4px rgba(239, 68, 68, 0.4); }
+    }
+    .live-blinker {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 9999px;
+      background: #EF4444;
+      animation: live-blink 1.25s ease-in-out infinite;
+    }
+    .news-reel-card {
+      position: relative;
+      z-index: 15;
+      width: 100%;
+      transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1), margin-left 320ms cubic-bezier(0.22, 1, 0.36, 1), transform 260ms cubic-bezier(0.22, 1, 0.36, 1), border-color 260ms ease, box-shadow 300ms ease;
+    }
+    .news-reel-card:hover {
+      z-index: 40;
+      transform: translateY(-3px);
+      border-color: rgba(248, 113, 113, 0.65) !important;
+      box-shadow: 0 26px 56px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(212, 175, 55, 0.42), 0 0 36px rgba(239, 68, 68, 0.16);
+    }
+    @media (min-width: 1280px) {
+      .news-reel-card:hover {
+        width: calc(100% + 195px);
+        margin-left: -195px;
+      }
+    }
+    .news-reel-headline {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .news-reel-card:hover .news-reel-headline {
+      -webkit-line-clamp: unset;
+    }
+    .news-item {
+      transition: transform 200ms ease, border-color 200ms ease, background-color 200ms ease;
+    }
+    .news-item:hover {
+      transform: translateX(2px);
+      border-color: rgba(212, 175, 55, 0.55);
+      background-color: rgba(16, 185, 129, 0.14);
+    }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: #080B09; }
+    ::-webkit-scrollbar-thumb { background: #1E3126; border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(212, 175, 55, 0.5); }
+  </style>
+</head>
+<body class="bg-[#080B09] text-[#E7EFEA] antialiased selection:bg-[#D4AF37]/30 selection:text-[#F3DC8B]">
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useCallback, useRef } = React;
+
+    const API_BASE_URL = window.location.origin;
+    const PREFERRED_SHARE_REGEX = /(\\.PR|-P|\\^|p[A-Z]$)/;
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        return await fetch(url, { ...options, signal: controller ? controller.signal : undefined });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    const PROHIBITED_SIC_RANGES = [
+      { min: 6021, max: 6199, reason: 'Tier 1 Rule 1.2: Conventional Riba-Based Banking & Credit Services (SIC 6021–6199, 0% Tolerance).' },
+      { min: 6211, max: 6282, reason: 'Tier 1 Rule 1.2: Conventional Securities Brokerage & Investment Banking (SIC 6211–6282, 0% Tolerance).' },
+      { min: 6311, max: 6411, reason: 'Tier 1 Rule 1.2: Conventional Commercial Insurance / Gharar (SIC 6311–6411, 0% Tolerance).' },
+      { min: 2082, max: 2085, reason: 'Tier 1 Rule 1.2: Alcohol & Intoxicants / Khamr Manufacturing (SIC 2082–2085, 0% Tolerance).' },
+      { min: 2111, max: 2141, reason: 'Tier 1 Rule 1.2: Tobacco & Cigarette Manufacturing (SIC 2111–2141, 0% Tolerance).' },
+      { min: 3482, max: 3489, reason: 'Tier 1 Rule 1.2 / 3.1a: Small Arms, Ammunition & Ordnance (SIC 3482–3489, 0% Tolerance).' },
+      { min: 3761, max: 3769, reason: 'Tier 1 Rule 1.2 / 3.1a: Guided Missiles & Space Weapons (SIC 3761–3769, 0% Tolerance).' },
+      { min: 3795, max: 3795, reason: 'Tier 1 Rule 1.2 / 3.1a: Tanks & Armored Combat Vehicles (SIC 3795, 0% Tolerance).' }
+    ];
+
+    const PROHIBITED_SECTOR_PATTERNS = [
+      { regex: /\\b(bank|bancorp|bancshares|banking|credit union|credit services|savings & loan|savings and loan|mortgage finance|consumer finance|investment banking|brokerage|capital markets|asset management|financial services|banks - diversified|banks - regional)\\b/i, reason: 'Tier 1 Rule 1.2: Conventional Riba-Based Banking & Financial Services (0% Tolerance).' },
+      { regex: /\\b(insurance|reinsurance|property & casualty|life & health insurance|underwriters)\\b/i, reason: 'Tier 1 Rule 1.2: Conventional Commercial Insurance / Gharar (0% Tolerance).' },
+      { regex: /\\b(breweries|brewers|distillers|vintners|winery|wineries|liquor|spirits|alcoholic|beverages - wineries|beverages - brewers)\\b/i, reason: 'Tier 1 Rule 1.2: Alcohol & Intoxicants / Khamr (0% Tolerance).' },
+      { regex: /\\b(casino|casinos|gambling|sportsbook|lottery|lotteries|igaming|wagering|resorts & casinos)\\b/i, reason: 'Tier 1 Rule 1.2: Gambling & Betting / Maysir (0% Tolerance).' },
+      { regex: /\\b(tobacco|cigarette|vaping|cannabis|marijuana)\\b/i, reason: 'Tier 1 Rule 1.2: Tobacco, Vaping & Recreational Cannabis (0% Tolerance).' },
+      { regex: /\\b(aerospace & defense|defense contractor|munitions|ordnance|guided missile|armored vehicle|small arms)\\b/i, reason: 'Tier 1 Rule 1.2 / 3.1a: Defense & Kinetic Weapons Manufacturing (0% Tolerance).' },
+      { regex: /\\b(swine|pork|hog farming)\\b/i, reason: 'Tier 1 Rule 1.2: Swine & Non-Halal Meat Production (0% Tolerance).' }
+    ];
+
+    function classifyProhibitedSector(entry) {
+      if (entry.assetType === 'PFD' || PREFERRED_SHARE_REGEX.test(entry.ticker || '')) {
+        return { isProhibited: true, reason: 'Tier 1 Rule 1.1: Preferred share prohibited under AAOIFI Standard No. 21.' };
+      }
+      if (entry.sicCode) {
+        const sicNum = Number(entry.sicCode);
+        if (!Number.isNaN(sicNum)) {
+          for (const r of PROHIBITED_SIC_RANGES) {
+            if (sicNum >= r.min && sicNum <= r.max) return { isProhibited: true, reason: r.reason };
+          }
+        }
+      }
+      const haystack = `${entry.name || ''} | ${entry.sector || ''} | ${entry.industry || ''} | ${entry.sicDescription || ''}`;
+      for (const rule of PROHIBITED_SECTOR_PATTERNS) {
+        if (rule.regex.test(haystack)) return { isProhibited: true, reason: rule.reason };
+      }
+      return { isProhibited: false, reason: null };
+    }
+
+    function evaluateDeterministicAudit(stock, policyMode = 'STRICT', aiReview = null) {
+      const t1 = stock.tier1, t2 = stock.tier2, t3 = stock.tier3;
+      const hardGateReasons = [];
+      if (t1.prohibitedSectorFlag || !t1.corePermissible) hardGateReasons.push(t1.prohibitedReason || 'Tier 1 Rule 1.2: Prohibited sector (0% tolerance).');
+      if (aiReview?.tier1QualitativeFlag) hardGateReasons.push(aiReview.tier1QualitativeFlag);
+      if (t1.preferredShareFlag || PREFERRED_SHARE_REGEX.test(stock.ticker)) hardGateReasons.push('Tier 1 Rule 1.1: Preferred share prohibited.');
+      if (t1.impureRevenueRatioPct !== null && t1.impureRevenueRatioPct !== undefined && t1.impureRevenueRatioPct >= 5.0) {
+        hardGateReasons.push(`Tier 1 Rule 1.3: Impure revenue (${t1.impureRevenueRatioPct.toFixed(2)}%) >= 5.00% ceiling.`);
+      }
+      if (t2.debtRatio36mPct !== null && t2.debtRatio36mPct !== undefined && t2.debtRatio36mPct >= 30.0) {
+        hardGateReasons.push(`Tier 2 Clause 3/4/2: Debt / 36M Avg Market Cap (${t2.debtRatio36mPct.toFixed(2)}%) >= 30.00% ceiling.`);
+      }
+      if (t2.cashRatio36mPct !== null && t2.cashRatio36mPct !== undefined && t2.cashRatio36mPct >= 30.0) {
+        hardGateReasons.push(`Tier 2 Clause 3/4/3: Cash / 36M Avg Market Cap (${t2.cashRatio36mPct.toFixed(2)}%) >= 30.00% ceiling.`);
+      }
+      if (t3.sipriMatch || t3.kineticDodUsd > 0) {
+        hardGateReasons.push('Tier 3 Rule 3.1a: Kinetic weapons / SIPRI Top 100 exclusion (0% tolerance).');
+      }
+      const geoIsStrictOnly = Boolean(t3.geopoliticalFlag && (t3.geopoliticalFlag.mode || 'ALL') === 'STRICT');
+  const geoTriggers = Boolean(t3.geopoliticalFlag && (policyMode === 'STRICT' || !geoIsStrictOnly));
+  if (geoTriggers) {
+    hardGateReasons.push(`Tier 3 Geopolitical Screen (${t3.geopoliticalFlag.source}): ${t3.geopoliticalFlag.summary}`);
+  } else if ((aiReview?.aiGeopoliticalFlag || aiReview?.ethicsHardGate) && !(geoIsStrictOnly && policyMode === 'STANDARD')) {
+    hardGateReasons.push(`Tier 3 AI Whitepaper Screen: ${aiReview.aiGeopoliticalFlag || 'Ethical / geopolitical hard-gate violation'}`);
+  }
+      if (t3.dodRatioPct >= 1.0) hardGateReasons.push(`Tier 3 Rule 3.1b: DoD obligations (${t3.dodRatioPct.toFixed(2)}%) >= 1.00% cap.`);
+      if (t3.pacDisbursements4yrUsd > 0 || t3.ldaFlag) hardGateReasons.push('Tier 3 Rule 3.2: PAC/lobbying disbursements violate zero-tolerance rule.');
+
+      const aiT3Score = typeof aiReview?.ethicsScore === 'number' ? aiReview.ethicsScore : (policyMode === 'STRICT' ? t3.strictScore : t3.standardScore);
+      if (hardGateReasons.length > 0) {
+        return {
+          overallStatus: 'NON_COMPLIANT',
+          totalScore: 0.0,
+          t1Score: (t1.prohibitedSectorFlag || aiReview?.tier1QualitativeFlag || (t1.impureRevenueRatioPct ?? 0) >= 5.0) ? 0.0 : t1.score,
+          t2Score: ((t2.debtRatio36mPct ?? 0) >= 30.0 || (t2.cashRatio36mPct ?? 0) >= 30.0) ? 0.0 : t2.score,
+          t3Score: 0.0,
+          hardGateTriggered: true,
+          hardGateReasons
+        };
+      }
+      const borderlineReason = t1.mediaBorderlineReason || aiReview?.tier1BorderlineFlag || null;
+      if (borderlineReason || t1.impureRevenueRatioPct === null || t2.debtRatio36mPct === null || t2.cashRatio36mPct === null) {
+        return { overallStatus: 'DOUBTFUL_AUDIT_REQUIRED', totalScore: null, t1Score: null, t2Score: null, t3Score: aiT3Score, hardGateTriggered: false, borderlineTriggered: Boolean(borderlineReason), hardGateReasons: [borderlineReason || 'Missing XBRL fields — manual review required.'] };
+      }
+      const t3Score = Math.max(0, Math.min(30, Number(aiT3Score.toFixed(1))));
+      const totalScore = Math.min(100, Number((t1.score + t2.score + t3Score).toFixed(1)));
+      const pitWarn = t2.pitVolatilityWarning;
+      return {
+        overallStatus: pitWarn ? 'COMPLIANT_WITH_VOLATILITY_WARNING' : (t1.impureRevenueRatioPct > 0 ? 'COMPLIANT_WITH_PURIFICATION' : 'COMPLIANT'),
+        totalScore, t1Score: t1.score, t2Score: t2.score, t3Score,
+        hardGateTriggered: false, hardGateReasons: []
+      };
+    }
+
+    function buildStockRecordFromBackend(data) {
+      const sectorCheck = classifyProhibitedSector({
+        ticker: data.ticker, name: data.company_name || data.name, sector: data.sector,
+        industry: data.industry, sicCode: data.sic_code, sicDescription: data.sic_description, assetType: data.asset_type
+      });
+      const mediaFlag = data.media_content_flag || null;
+      const prohibitedServices = Array.isArray(data.prohibited_services) ? data.prohibited_services : [];
+  const t1RegistryFail = prohibitedServices.find((s) => s.tier === 'Tier 1' && s.severity === 'HARD_FAIL');
+  const prohibited = sectorCheck.isProhibited || mediaFlag?.type === 'HARD_FAIL' || Boolean(t1RegistryFail);
+      const prohibitedReason = sectorCheck.reason || (mediaFlag?.type === 'HARD_FAIL' ? mediaFlag.reason : null) || (t1RegistryFail ? `${t1RegistryFail.tier} ${t1RegistryFail.rule}: ${t1RegistryFail.category} — ${t1RegistryFail.detail}` : null);
+      const mediaBorderlineReason = mediaFlag?.type === 'BORDERLINE' ? mediaFlag.reason : null;
+      const rev = data.total_revenue > 0 ? data.total_revenue : null;
+      const intInc = data.interest_income ?? 0;
+      const dodUsd = data.dod_awards_usd ?? 0;
+      const impureNumerator = intInc + (dodUsd > 0 && (data.dod_ratio_pct || 0) < 1.0 ? dodUsd : 0);
+      const impurePct = rev ? Number(((impureNumerator / rev) * 100).toFixed(2)) : null;
+      const mc36 = data.market_cap_36m || data.market_cap_pit || null;
+      const mcPit = data.market_cap_pit || mc36;
+      const debtPct36 = mc36 && data.total_debt != null ? Number(((data.total_debt / mc36) * 100).toFixed(2)) : null;
+      const cashPct36 = mc36 && data.cash_and_marketable != null ? Number(((data.cash_and_marketable / mc36) * 100).toFixed(2)) : null;
+      const debtPctPit = mcPit && data.total_debt != null ? Number(((data.total_debt / mcPit) * 100).toFixed(2)) : null;
+      const cashPctPit = mcPit && data.cash_and_marketable != null ? Number(((data.cash_and_marketable / mcPit) * 100).toFixed(2)) : null;
+      const pitVolatilityWarning = (debtPct36 !== null && debtPct36 < 30 && debtPctPit !== null && debtPctPit >= 30) || (cashPct36 !== null && cashPct36 < 30 && cashPctPit !== null && cashPctPit >= 30);
+
+      const t1Pass = !prohibited && impurePct !== null && impurePct < 5.0;
+      const t1Score = !t1Pass ? 0.0 : Number((15.0 + Math.max(0, 20.0 * (1 - impurePct / 5.0))).toFixed(1));
+      const t2Pass = debtPct36 !== null && cashPct36 !== null && debtPct36 < 30.0 && cashPct36 < 30.0;
+      const t2Score = t2Pass ? Number((17.5 * (1 - debtPct36 / 30.0) + 17.5 * (1 - cashPct36 / 30.0)).toFixed(1)) : 0.0;
+
+      const geoFlag = data.geopolitical_flag || null;
+      const dodRatio = data.dod_ratio_pct || 0.0;
+      const sipriMatch = Boolean(data.sipri_match);
+      const kineticDodUsd = data.kinetic_dod_usd || 0.0;
+      const pacUsd = data.pac_disbursements_4yr_usd || 0.0;
+      const ldaFlag = Boolean(data.lda_flag);
+      const geoTriggersStrict = Boolean(geoFlag);
+  const geoTriggersStandard = Boolean(geoFlag && (geoFlag.mode || 'ALL') !== 'STRICT');
+  const t3PassStrict = !geoTriggersStrict && !sipriMatch && kineticDodUsd === 0 && dodRatio < 1.0 && pacUsd === 0 && !ldaFlag;
+  const t3PassStandard = !geoTriggersStandard && !sipriMatch && kineticDodUsd === 0 && dodRatio < 1.0 && pacUsd === 0 && !ldaFlag;
+  const t3Pass = t3PassStrict;
+  const t3StrictScore = t3PassStrict ? Number(Math.max(0, 30.0 - dodRatio * 15.0).toFixed(1)) : 0.0;
+  const t3StandardScore = t3PassStandard ? Number(Math.max(0, 30.0 - dodRatio * 15.0 - (geoFlag && geoFlag.mode === 'STRICT' ? 8.0 : 0.0)).toFixed(1)) : 0.0;
+      const t3Score = t3Pass ? Number(Math.max(0, 30.0 - dodRatio * 15.0).toFixed(1)) : 0.0;
+
+      const etfHoldings = Array.isArray(data.etf_holdings?.holdings)
+        ? data.etf_holdings.holdings.slice(0, 8).map((h) => ({
+            name: `${h.ticker || ''} — ${h.name || 'ETF Constituent'}`,
+            jurisdiction: `${((h.weight || 0) * 100).toFixed(2)}% Weight`,
+            status: 'LOOK_THROUGH',
+            note: h.sector || 'ETF Look-Through Constituent'
+          }))
+        : null;
+
+      return {
+        ticker: data.ticker,
+        name: data.company_name || data.ticker,
+        exchange: data.exchange || 'US',
+        cik: data.cik || 'SEC-EDGAR',
+        assetType: data.asset_type || 'CS',
+        sector: data.sector || 'Public Equity',
+        industry: data.industry || data.sic_description || 'Public Corporation',
+        description: data.description || '',
+        price: data.price ?? 0.0,
+        previousClose: data.previous_close,
+        open: data.open,
+        dayLow: data.day_low,
+        dayHigh: data.day_high,
+        w52Low: data.fifty_two_week_low,
+        w52High: data.fifty_two_week_high,
+        volume: data.volume,
+        change: data.day_change ?? 0.0,
+        changePct: data.change_1d_pct ?? 0.0,
+        marketCapPit: mcPit,
+        marketCap36m: mc36,
+        historicalBars: Array.isArray(data.bars) ? data.bars : null,
+        fromCache: Boolean(data.from_cache),
+        quoteCached: Boolean(data.quote_cached),
+        quarter: data.quarter || 'CURRENT',
+        filingUrl: data.cik ? `https://www.sec.gov/edgar/browse/?CIK=${data.cik}` : 'https://www.sec.gov/edgar/searchedgar/companysearch',
+        prohibitedServices,
+    tier1: {
+          status: prohibited ? 'FAIL' : (mediaBorderlineReason || impurePct === null) ? 'DOUBTFUL' : t1Pass ? 'PASS' : 'FAIL',
+          score: t1Score, corePermissible: !prohibited, prohibitedSectorFlag: prohibited,
+          prohibitedReason: prohibitedReason, mediaBorderlineReason: mediaBorderlineReason, preferredShareFlag: data.asset_type === 'PFD',
+          impureRevenueRatioPct: impurePct, interestIncomeUsd: intInc, totalRevenueUsd: rev,
+          xbrlCitation: prohibited ? prohibitedReason : mediaBorderlineReason ? mediaBorderlineReason : rev ? `Revenue $${(rev / 1e9).toFixed(2)}B` : 'Missing XBRL revenue'
+        },
+        tier2: {
+          status: debtPct36 === null || cashPct36 === null ? 'DOUBTFUL' : t2Pass ? 'PASS' : 'FAIL',
+          score: t2Score, debtRatio36mPct: debtPct36, cashRatio36mPct: cashPct36,
+          pitVolatilityWarning,
+          totalDebtUsd: data.total_debt, cashAndMarketableUsd: data.cash_and_marketable,
+          xbrlCitation: debtPct36 !== null ? `Debt ${debtPct36.toFixed(2)}% | Cash ${cashPct36.toFixed(2)}% (36M Avg)` : 'Missing XBRL balance sheet'
+        },
+        tier3: {
+          strictStatus: t3PassStrict ? 'PASS' : 'FAIL',
+      standardStatus: t3PassStandard ? 'PASS' : 'FAIL',
+      strictScore: t3StrictScore,
+      standardScore: t3StandardScore,
+          dodRatioPct: dodRatio, dodAwardsUsd: dodUsd, sipriMatch, kineticDodUsd,
+          pacDisbursements4yrUsd: pacUsd, pacMatchedEntity: data.pac_matched_entity,
+          pacApiChecked: Boolean(data.pac_api_checked), ldaFlag, ldaApiChecked: Boolean(data.lda_api_checked),
+          geopoliticalFlag: geoFlag,
+          subsidiaries: etfHoldings || [{ name: `${data.company_name || data.ticker} Operating Entity`, jurisdiction: 'SEC / USAspending / Geopolitical', status: t3Pass ? 'CLEAN' : 'FLAGGED', note: geoFlag ? geoFlag.summary : 'Screened via backend Tier 3 pipeline.' }]
+        },
+        etfHoldings,
+        sharesOutstanding: data.shares_outstanding || 1000000000
+      };
+    }
+
+    /* 4% Opacity Inline SVG Girih Lattice Canvas Background */
+    function GirihBackground() {
+      return (
+        <svg className="fixed inset-0 w-full h-full pointer-events-none z-0" aria-hidden="true">
+          <defs>
+            <pattern id="girih-lattice" width="120" height="120" patternUnits="userSpaceOnUse">
+              <g stroke="#D4AF37" strokeWidth="0.7" fill="none" opacity="0.04">
+                <polygon points="60,8 75,23 97,23 97,45 112,60 97,75 97,97 75,97 60,112 45,97 23,97 23,75 8,60 23,45 23,23 45,23" />
+                <polygon points="60,24 71,35 85,35 85,49 96,60 85,71 85,85 71,85 60,96 49,85 35,85 35,71 24,60 35,49 35,35 49,35" />
+                <rect x="44" y="44" width="32" height="32" />
+                <rect x="44" y="44" width="32" height="32" transform="rotate(45 60 60)" />
+                <line x1="0" y1="60" x2="8" y2="60" />
+                <line x1="112" y1="60" x2="120" y2="60" />
+                <line x1="60" y1="0" x2="60" y2="8" />
+                <line x1="60" y1="112" x2="60" y2="120" />
+                <line x1="0" y1="0" x2="23" y2="23" />
+                <line x1="120" y1="0" x2="97" y2="23" />
+                <line x1="0" y1="120" x2="23" y2="97" />
+                <line x1="120" y1="120" x2="97" y2="97" />
+                <circle cx="60" cy="60" r="4" />
+              </g>
+            </pattern>
+          </defs>
+          <rect width="100%" height="100%" fill="url(#girih-lattice)" />
+        </svg>
+      );
+    }
+
+    /* Thin Brushed-Gold 8-Point Rub el Hizb Brand Mark */
+    function RubElHizbBrandMark({ size = 38 }) {
+      return (
+        <svg width={size} height={size} viewBox="0 0 64 64" className="shrink-0" aria-hidden="true">
+          <defs>
+            <linearGradient id="goldBrandStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#F3DC8B" />
+              <stop offset="50%" stopColor="#D4AF37" />
+              <stop offset="100%" stopColor="#9C7B1E" />
+            </linearGradient>
+          </defs>
+          <rect x="13" y="13" width="38" height="38" rx="1.5" fill="rgba(6,78,59,0.28)" stroke="url(#goldBrandStroke)" strokeWidth="1.35" />
+          <rect x="13" y="13" width="38" height="38" rx="1.5" fill="rgba(6,78,59,0.22)" stroke="url(#goldBrandStroke)" strokeWidth="1.35" transform="rotate(45 32 32)" />
+          <circle cx="32" cy="32" r="14" fill="#080B09" stroke="url(#goldBrandStroke)" strokeWidth="0.9" strokeOpacity="0.7" />
+          <circle cx="32" cy="32" r="2.2" fill="#D4AF37" />
+          <circle cx="32" cy="7.5" r="1.2" fill="#E9CE73" />
+          <circle cx="56.5" cy="32" r="1.2" fill="#E9CE73" />
+          <circle cx="32" cy="56.5" r="1.2" fill="#E9CE73" />
+          <circle cx="7.5" cy="32" r="1.2" fill="#E9CE73" />
+        </svg>
+      );
+    }
+
+    /* ISC-Licensed Lucide Vector UI Icons (100% Free Commercial Use, Zero External CDN Dependency) */
+    function UiIcon({ name, className = 'w-4 h-4' }) {
+      const common = {
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: '1.85',
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        className: `shrink-0 ${className}`,
+        'aria-hidden': 'true'
+      };
+      switch (name) {
+        case 'shield-check':
+          return <svg {...common}><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="m9 12 2 2 4-4" /></svg>;
+        case 'shield-alert':
+          return <svg {...common}><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="M12 8v4" /><path d="M12 16h.01" /></svg>;
+        case 'scale':
+          return <svg {...common}><path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z" /><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z" /><path d="M7 21h10" /><path d="M12 3v18" /><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2" /></svg>;
+        case 'globe':
+          return <svg {...common}><circle cx="12" cy="12" r="10" /><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /><path d="M2 12h20" /></svg>;
+        case 'coins':
+          return <svg {...common}><circle cx="8" cy="8" r="6" /><path d="M18.09 10.37A6 6 0 1 1 10.34 18" /><path d="M7 6h1v4" /><path d="m16.71 13.88.7.71-2.82 2.82" /></svg>;
+        case 'sparkles':
+          return <svg {...common}><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" /><path d="M20 3v4" /><path d="M22 5h-4" /></svg>;
+        case 'radar':
+          return <svg {...common}><path d="M19.07 4.93A10 10 0 0 0 6.99 3.34" /><path d="M4 6h.01" /><path d="M2.29 9.62A10 10 0 1 0 21.31 8.35" /><path d="M16.24 7.76A6 6 0 1 0 8.23 16.67" /><path d="M12 18h.01" /><path d="M17.99 11.66A6 6 0 0 1 15.77 16.67" /><circle cx="12" cy="12" r="2" /><path d="m13.41 10.59 5.66-5.66" /></svg>;
+        case 'arrow-left':
+          return <svg {...common}><path d="m12 19-7-7 7-7" /><path d="M19 12H5" /></svg>;
+        case 'refresh':
+          return <svg {...common}><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></svg>;
+        case 'external-link':
+          return <svg {...common}><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>;
+        case 'download':
+          return <svg {...common}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" x2="12" y1="15" y2="3" /></svg>;
+        case 'file-text':
+          return <svg {...common}><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /><path d="M10 9H8" /><path d="M16 13H8" /><path d="M16 17H8" /></svg>;
+        case 'newspaper':
+          return <svg {...common}><path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2" /><path d="M18 14h-8" /><path d="M15 18h-5" /><path d="M10 6h8v4h-8V6Z" /></svg>;
+        case 'arrow-up-right':
+          return <svg {...common}><path d="M7 7h10v10" /><path d="M7 17 17 7" /></svg>;
+        case 'building':
+          return <svg {...common}><rect width="16" height="20" x="4" y="2" rx="2" ry="2" /><path d="M9 22v-4h6v4" /><path d="M8 6h.01" /><path d="M16 6h.01" /><path d="M12 6h.01" /><path d="M12 10h.01" /><path d="M12 14h.01" /><path d="M16 10h.01" /><path d="M16 14h.01" /><path d="M8 10h.01" /><path d="M8 14h.01" /></svg>;
+        case 'layers':
+          return <svg {...common}><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" /><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" /><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" /></svg>;
+        case 'cpu':
+          return <svg {...common}><rect width="16" height="16" x="4" y="4" rx="2" /><rect width="6" height="6" x="9" y="9" rx="1" /><path d="M15 2v2" /><path d="M15 20v2" /><path d="M2 15h2" /><path d="M2 9h2" /><path d="M20 15h2" /><path d="M20 9h2" /><path d="M9 2v2" /><path d="M9 20v2" /></svg>;
+        case 'heart-pulse':
+          return <svg {...common}><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" /><path d="M3.22 12H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27" /></svg>;
+        case 'landmark':
+          return <svg {...common}><line x1="3" x2="21" y1="22" y2="22" /><line x1="6" x2="6" y1="18" y2="11" /><line x1="10" x2="10" y1="18" y2="11" /><line x1="14" x2="14" y1="18" y2="11" /><line x1="18" x2="18" y1="18" y2="11" /><polygon points="12 2 20 7 4 7" /></svg>;
+        case 'zap':
+          return <svg {...common}><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" /></svg>;
+        case 'shopping-bag':
+          return <svg {...common}><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z" /><path d="M3 6h18" /><path d="M16 10a4 4 0 0 1-8 0" /></svg>;
+        case 'factory':
+          return <svg {...common}><path d="M2 20a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8l-7 5V8l-7 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z" /><path d="M17 18h1" /><path d="M12 18h1" /><path d="M7 18h1" /></svg>;
+        case 'wine':
+          return <svg {...common}><path d="M8 22h8" /><path d="M7 10h10" /><path d="M12 15v7" /><path d="M12 15a5 5 0 0 0 5-5c0-2-.5-4-2-8H9c-1.5 4-2 6-2 8a5 5 0 0 0 5 5Z" /></svg>;
+        case 'cigarette':
+          return <svg {...common}><path d="M17 12H3a1 1 0 0 0-1 1v2a1 1 0 0 0 1 1h14" /><path d="M18 8c0-2.5-2-2.5-2-5" /><path d="M21 16a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" /><path d="M22 8c0-2.5-2-2.5-2-5" /><path d="M7 12v4" /></svg>;
+        case 'dice':
+          return <svg {...common}><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /><path d="M16 8h.01" /><path d="M8 8h.01" /><path d="M8 16h.01" /><path d="M16 16h.01" /><path d="M12 12h.01" /></svg>;
+        case 'crosshair':
+          return <svg {...common}><circle cx="12" cy="12" r="10" /><line x1="22" x2="18" y1="12" y2="12" /><line x1="6" x2="2" y1="12" y2="12" /><line x1="12" x2="12" y1="6" y2="2" /><line x1="12" x2="12" y1="22" y2="18" /></svg>;
+        case 'ban':
+          return <svg {...common}><circle cx="12" cy="12" r="10" /><path d="m4.9 4.9 14.2 14.2" /></svg>;
+        case 'alert-triangle':
+          return <svg {...common}><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>;
+        default:
+          return <svg {...common}><path d="M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16" /><rect width="20" height="14" x="2" y="6" rx="2" /></svg>;
+      }
+    }
+
+    function sectorIconName(sector, assetType) {
+      if (assetType === 'ETF') return 'layers';
+      const s = (sector || '').toLowerCase();
+      if (s.includes('tech') || s.includes('semiconductor') || s.includes('communication')) return 'cpu';
+      if (s.includes('health') || s.includes('pharma') || s.includes('bio')) return 'heart-pulse';
+      if (s.includes('financ') || s.includes('bank') || s.includes('insur')) return 'landmark';
+      if (s.includes('energy') || s.includes('utilit')) return 'zap';
+      if (s.includes('consumer') || s.includes('retail')) return 'shopping-bag';
+      if (s.includes('industr') || s.includes('manuf')) return 'factory';
+      if (s.includes('real estate')) return 'building';
+      if (s.includes('material')) return 'layers';
+      return 'briefcase';
+    }
+
+    function prohibitedIconName(category) {
+      const c = (category || '').toLowerCase();
+      if (c.includes('alcohol') || c.includes('khamr')) return 'wine';
+      if (c.includes('tobacco') || c.includes('nicotine') || c.includes('cannabis') || c.includes('vaping')) return 'cigarette';
+      if (c.includes('gambl') || c.includes('casino') || c.includes('betting') || c.includes('loot')) return 'dice';
+      if (c.includes('weapon') || c.includes('defense') || c.includes('dod') || c.includes('sipri') || c.includes('surveillance') || c.includes('occupation')) return 'crosshair';
+      if (c.includes('bank') || c.includes('riba') || c.includes('debt') || c.includes('cash') || c.includes('interest') || c.includes('credit') || c.includes('insurance')) return 'landmark';
+      if (c.includes('pac') || c.includes('lobby') || c.includes('sovereign')) return 'globe';
+      if (c.includes('pork') || c.includes('swine') || c.includes('adult') || c.includes('preferred')) return 'ban';
+      return 'alert-triangle';
+    }
+
+    /* Original Public-Domain Octagonal Geometric Ticker Monogram Emblem (100% Trademark-Free) */
+    function TickerEmblem({ ticker, size = 32 }) {
+      const sym = (ticker || '?').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) || '?';
+      let hash = 0;
+      for (let i = 0; i < sym.length; i++) hash = ((hash << 5) - hash) + sym.charCodeAt(i);
+      const palettes = [
+        { bg: '#064E3B', stroke: '#D4AF37', text: '#F3DC8B' },
+        { bg: '#0D3B2E', stroke: '#10B981', text: '#A7F3D0' },
+        { bg: '#1B2E24', stroke: '#E9CE73', text: '#F3DC8B' },
+        { bg: '#0E2A22', stroke: '#34D399', text: '#D1FAE5' }
+      ];
+      const pal = palettes[Math.abs(hash) % palettes.length];
+      const fontSize = sym.length <= 2 ? 17 : sym.length === 3 ? 13.5 : 10.5;
+      return (
+        <svg width={size} height={size} viewBox="0 0 48 48" className="shrink-0" aria-hidden="true">
+          <polygon points="15,3 33,3 45,15 45,33 33,45 15,45 3,33 3,15" fill={pal.bg} stroke={pal.stroke} strokeWidth="1.8" />
+          <polygon points="17,7 31,7 41,17 41,31 31,41 17,41 7,31 7,17" fill="none" stroke={pal.stroke} strokeWidth="0.65" strokeOpacity="0.4" />
+          <text x="24" y="25" textAnchor="middle" dominantBaseline="central" fill={pal.text} fontSize={fontSize} fontWeight="700" fontFamily="'JetBrains Mono', 'SF Mono', monospace" letterSpacing="-0.02em">{sym}</text>
+        </svg>
+      );
+    }
+
+    /* 0-100 Radial Compliance Gauge Framed by Thin Brushed-Gold 8-Point Rub el Hizb Octagram */
+    function RadialComplianceGauge({ score, status }) {
+      const r = 64, c = 2 * Math.PI * r;
+      const val = score == null ? 0 : Math.max(0, Math.min(100, score));
+      const strokeColor = status === 'DOUBTFUL_AUDIT_REQUIRED'
+        ? '#F59E0B'
+        : status === 'NON_COMPLIANT'
+          ? '#EF4444'
+          : '#10B981';
+      const glowColor = status === 'DOUBTFUL_AUDIT_REQUIRED'
+        ? 'rgba(245,158,11,0.45)'
+        : status === 'NON_COMPLIANT'
+          ? 'rgba(239,68,68,0.45)'
+          : 'rgba(16,185,129,0.45)';
+
+      return (
+        <div className="relative flex items-center justify-center w-48 h-48 mx-auto select-none">
+          <svg className="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 220 220" aria-hidden="true">
+            <defs>
+              <linearGradient id="rubGoldFrame" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stopColor="#F5DF96" stopOpacity="0.9" />
+                <stop offset="50%" stopColor="#D4AF37" stopOpacity="0.7" />
+                <stop offset="100%" stopColor="#8F6E1A" stopOpacity="0.85" />
+              </linearGradient>
+            </defs>
+            <rect x="34" y="34" width="152" height="152" rx="2" fill="none" stroke="url(#rubGoldFrame)" strokeWidth="1.05" />
+            <rect x="34" y="34" width="152" height="152" rx="2" fill="none" stroke="url(#rubGoldFrame)" strokeWidth="1.05" transform="rotate(45 110 110)" />
+            <circle cx="110" cy="110" r="82" fill="none" stroke="#D4AF37" strokeWidth="0.6" strokeDasharray="2 4" strokeOpacity="0.45" />
+            {[0, 45, 90, 135, 180, 225, 270, 315].map((deg) => {
+              const rad = (deg * Math.PI) / 180;
+              const x = 110 + 107.5 * Math.cos(rad);
+              const y = 110 + 107.5 * Math.sin(rad);
+              return <circle key={deg} cx={x.toFixed(1)} cy={y.toFixed(1)} r="1.5" fill="#D4AF37" opacity="0.75" />;
+            })}
+          </svg>
+
+          <svg className="w-36 h-36 transform -rotate-90 relative z-10" viewBox="0 0 160 160">
+            <circle cx="80" cy="80" r={r} stroke="rgba(255,255,255,0.08)" strokeWidth="9.5" fill="rgba(8,11,9,0.72)" />
+            <circle
+              className="gauge-ring"
+              cx="80"
+              cy="80"
+              r={r}
+              stroke={strokeColor}
+              strokeWidth="9.5"
+              strokeDasharray={c}
+              strokeDashoffset={c - (val / 100) * c}
+              strokeLinecap="round"
+              fill="transparent"
+              style={{ filter: `drop-shadow(0 0 7px ${glowColor})` }}
+            />
+          </svg>
+
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center text-center">
+            <span className="font-tabular text-3xl font-bold tracking-tight text-white">
+              {status === 'DOUBTFUL_AUDIT_REQUIRED' ? 'N/A' : val.toFixed(1)}
+            </span>
+            <span className="text-[10px] font-semibold uppercase tracking-[0.22em] text-[#D4AF37] mt-0.5">
+              {status === 'DOUBTFUL_AUDIT_REQUIRED' ? 'Audit Req' : '/ 100 Index'}
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    /* Marked Threshold Bar for Tier 1 (<5%), Tier 2 (<30%), Tier 3 (<1%) */
+    function ThresholdBar({ label, valuePct, thresholdPct, maxScalePct, unit = '%', breached = false, nullLabel = 'N/A' }) {
+      const hasVal = valuePct !== null && valuePct !== undefined && !Number.isNaN(valuePct);
+      const fillPct = hasVal ? Math.min(100, Math.max(0, (valuePct / maxScalePct) * 100)) : 0;
+      const markerPct = Math.min(96, Math.max(4, (thresholdPct / maxScalePct) * 100));
+      const isFail = breached || (hasVal && valuePct >= thresholdPct);
+      const isNear = !isFail && hasVal && valuePct >= thresholdPct * 0.78;
+      const barColor = isFail
+        ? 'bg-gradient-to-r from-red-700 to-red-500'
+        : isNear
+          ? 'bg-gradient-to-r from-amber-600 to-[#D4AF37]'
+          : 'bg-gradient-to-r from-[#064E3B] to-[#10B981]';
+
+      return (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="text-emerald-100/75 font-medium">{label}</span>
+            <div className="flex items-center gap-2 font-tabular">
+              <span className={`font-semibold ${isFail ? 'text-red-400' : hasVal ? 'text-emerald-300' : 'text-amber-300'}`}>
+                {hasVal ? `${valuePct.toFixed(2)}${unit}` : nullLabel}
+              </span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#D4AF37]/10 border border-[#D4AF37]/30 text-[#E9CE73]">
+                Cap &lt;{thresholdPct}{unit}
+              </span>
+            </div>
+          </div>
+          <div className="relative h-2.5 rounded-full bg-[#080B09] border border-emerald-900/60 overflow-visible">
+            <div className={`tier-bar h-full rounded-full ${barColor}`} style={{ width: `${fillPct}%` }} />
+            <div
+              className="absolute -top-1 -bottom-1 w-[2px] bg-[#D4AF37] shadow-[0_0_8px_rgba(212,175,55,0.9)]"
+              style={{ left: `${markerPct}%` }}
+              title={`Whitepaper threshold: <${thresholdPct}${unit}`}
+            />
+          </div>
+        </div>
+      );
+    }
+
+    /* TradingView Lightweight Charts Dark Emerald-and-Gold OHLCV Component (with Interactive SVG OHLCV Fallback) */
+    function TradingViewOHLCVChart({ bars, timeframe, ticker }) {
+      const containerRef = useRef(null);
+      const chartRef = useRef(null);
+      const [chartMode, setChartMode] = useState('candle');
+      const [hoveredBar, setHoveredBar] = useState(null);
+      const [svgHoverIdx, setSvgHoverIdx] = useState(null);
+      const [libAvailable, setLibAvailable] = useState(() => Boolean(window.LightweightCharts));
+
+      const normalizedBars = useMemo(() => {
+        if (!Array.isArray(bars) || bars.length === 0) return [];
+        const isIntraday = timeframe === '1D' || timeframe === '5D';
+        const map = new Map();
+        for (const b of bars) {
+          if (b == null || b.c == null) continue;
+          let timeVal;
+          if (isIntraday || String(b.t).includes(':')) {
+            const iso = String(b.t).replace(' ', 'T') + (String(b.t).length === 16 ? ':00Z' : 'Z');
+            const ts = Math.floor(Date.parse(iso) / 1000);
+            if (!Number.isFinite(ts)) continue;
+            timeVal = ts;
+          } else {
+            timeVal = String(b.t).slice(0, 10);
+          }
+          map.set(timeVal, {
+            time: timeVal,
+            rawT: String(b.t),
+            open: Number(b.o ?? b.c),
+            high: Number(b.h ?? b.c),
+            low: Number(b.l ?? b.c),
+            close: Number(b.c),
+            volume: Number(b.v ?? 0)
+          });
+        }
+        return Array.from(map.values()).sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+      }, [bars, timeframe]);
+
+      useEffect(() => {
+        if (!window.LightweightCharts) {
+          setLibAvailable(false);
+          return;
+        }
+        setLibAvailable(true);
+        const el = containerRef.current;
+        if (!el) return;
+
+        if (chartRef.current) {
+          chartRef.current.remove();
+          chartRef.current = null;
+        }
+
+        const chart = window.LightweightCharts.createChart(el, {
+          width: el.clientWidth || 640,
+          height: 320,
+          layout: {
+            background: { type: 'solid', color: '#0A100D' },
+            textColor: '#98B3A5',
+            fontFamily: "'SF Mono', 'JetBrains Mono', monospace",
+            fontSize: 11
+          },
+          grid: {
+            vertLines: { color: 'rgba(16, 185, 129, 0.06)' },
+            horzLines: { color: 'rgba(212, 175, 55, 0.07)' }
+          },
+          crosshair: {
+            mode: window.LightweightCharts.CrosshairMode.Normal,
+            vertLine: { color: 'rgba(212, 175, 55, 0.55)', width: 1, style: 2, labelBackgroundColor: '#064E3B' },
+            horzLine: { color: 'rgba(212, 175, 55, 0.55)', width: 1, style: 2, labelBackgroundColor: '#064E3B' }
+          },
+          rightPriceScale: {
+            borderColor: 'rgba(16, 185, 129, 0.18)',
+            scaleMargins: { top: 0.08, bottom: 0.22 }
+          },
+          timeScale: {
+            borderColor: 'rgba(16, 185, 129, 0.18)',
+            timeVisible: timeframe === '1D' || timeframe === '5D',
+            secondsVisible: false
+          }
+        });
+        chartRef.current = chart;
+
+        let mainSeries;
+        if (chartMode === 'candle') {
+          mainSeries = chart.addCandlestickSeries({
+            upColor: '#10B981',
+            downColor: '#D4AF37',
+            borderUpColor: '#34D399',
+            borderDownColor: '#E9CE73',
+            wickUpColor: '#10B981',
+            wickDownColor: '#D4AF37'
+          });
+          mainSeries.setData(normalizedBars.map((b) => ({
+            time: b.time, open: b.open, high: b.high, low: b.low, close: b.close
+          })));
+        } else {
+          mainSeries = chart.addAreaSeries({
+            lineColor: '#10B981',
+            topColor: 'rgba(16, 185, 129, 0.34)',
+            bottomColor: 'rgba(6, 78, 59, 0.02)',
+            lineWidth: 2,
+            crosshairMarkerBackgroundColor: '#D4AF37',
+            crosshairMarkerBorderColor: '#080B09'
+          });
+          mainSeries.setData(normalizedBars.map((b) => ({ time: b.time, value: b.close })));
+        }
+
+        const volSeries = chart.addHistogramSeries({
+          priceFormat: { type: 'volume' },
+          priceScaleId: 'volume'
+        });
+        chart.priceScale('volume').applyOptions({
+          scaleMargins: { top: 0.80, bottom: 0 }
+        });
+        volSeries.setData(normalizedBars.map((b) => ({
+          time: b.time,
+          value: b.volume,
+          color: b.close >= b.open ? 'rgba(16, 185, 129, 0.28)' : 'rgba(212, 175, 55, 0.24)'
+        })));
+
+        chart.timeScale().fitContent();
+
+        const lookupByTime = new Map(normalizedBars.map((b) => [String(b.time), b]));
+        chart.subscribeCrosshairMove((param) => {
+          if (!param || !param.time) {
+            setHoveredBar(null);
+            return;
+          }
+          const key = typeof param.time === 'object'
+            ? `${param.time.year}-${String(param.time.month).padStart(2, '0')}-${String(param.time.day).padStart(2, '0')}`
+            : String(param.time);
+          setHoveredBar(lookupByTime.get(key) || null);
+        });
+
+        const ro = typeof ResizeObserver !== 'undefined'
+          ? new ResizeObserver((entries) => {
+              for (const entry of entries) {
+                const w = Math.floor(entry.contentRect.width);
+                if (w > 0 && chartRef.current) chartRef.current.applyOptions({ width: w });
+              }
+            })
+          : null;
+        if (ro) ro.observe(el);
+
+        return () => {
+          if (ro) ro.disconnect();
+          if (chartRef.current) {
+            chartRef.current.remove();
+            chartRef.current = null;
+          }
+        };
+      }, [normalizedBars, chartMode, timeframe, ticker]);
+
+      const svgMetrics = useMemo(() => {
+        if (!normalizedBars.length) return null;
+        const sample = normalizedBars.length > 140
+          ? normalizedBars.filter((_, idx) => idx % Math.ceil(normalizedBars.length / 140) === 0 || idx === normalizedBars.length - 1)
+          : normalizedBars;
+        const lows = sample.map((b) => b.low);
+        const highs = sample.map((b) => b.high);
+        const vols = sample.map((b) => b.volume || 0);
+        const minP = Math.min(...lows);
+        const maxP = Math.max(...highs);
+        const range = Math.max(0.01, maxP - minP);
+        const maxV = Math.max(1, ...vols);
+        const W = 720, H = 300, priceTop = 18, priceH = 212, volTop = 242, volH = 44;
+        const step = W / Math.max(1, sample.length);
+        const barW = Math.max(2, Math.min(7, step * 0.65));
+        const yOf = (p) => priceTop + (1 - (p - minP) / range) * priceH;
+        const points = sample.map((b, i) => ({
+          b,
+          x: i * step + step / 2,
+          yO: yOf(b.open),
+          yH: yOf(b.high),
+          yL: yOf(b.low),
+          yC: yOf(b.close),
+          vH: ((b.volume || 0) / maxV) * volH,
+          up: b.close >= b.open
+        }));
+        const linePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)},${p.yC.toFixed(1)}`).join(' ');
+        const areaPath = `${linePath} L ${points[points.length - 1].x.toFixed(1)},${priceTop + priceH} L ${points[0].x.toFixed(1)},${priceTop + priceH} Z`;
+        return { points, barW, W, H, priceTop, priceH, volTop, volH, minP, maxP, linePath, areaPath };
+      }, [normalizedBars]);
+
+      const activeSvgPoint = (svgHoverIdx !== null && svgMetrics?.points[svgHoverIdx]) ? svgMetrics.points[svgHoverIdx] : null;
+      const latestBar = hoveredBar || activeSvgPoint?.b || normalizedBars[normalizedBars.length - 1] || null;
+
+      return (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-tabular px-1">
+            {latestBar ? (
+              <div className="flex flex-wrap items-center gap-3 text-emerald-100/80">
+                <span className="text-[#D4AF37] font-semibold">{latestBar.rawT}</span>
+                <span>O <strong className="text-white">${latestBar.open.toFixed(2)}</strong></span>
+                <span>H <strong className="text-emerald-300">${latestBar.high.toFixed(2)}</strong></span>
+                <span>L <strong className="text-[#E9CE73]">${latestBar.low.toFixed(2)}</strong></span>
+                <span>C <strong className="text-white">${latestBar.close.toFixed(2)}</strong></span>
+                {latestBar.volume > 0 && (
+                  <span className="text-emerald-100/60">Vol {(latestBar.volume / 1e6).toFixed(2)}M</span>
+                )}
+              </div>
+            ) : (
+              <span className="text-emerald-100/50">Loading OHLCV market feed...</span>
+            )}
+            <div className="flex items-center gap-1 bg-[#080B09] p-0.5 rounded-lg border border-emerald-900/60">
+              <button
+                onClick={() => setChartMode('candle')}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${chartMode === 'candle' ? 'bg-[#064E3B] text-[#F3DC8B]' : 'text-emerald-100/60 hover:text-white'}`}
+              >
+                OHLCV
+              </button>
+              <button
+                onClick={() => setChartMode('area')}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${chartMode === 'area' ? 'bg-[#064E3B] text-[#F3DC8B]' : 'text-emerald-100/60 hover:text-white'}`}
+              >
+                Area
+              </button>
+            </div>
+          </div>
+
+          <div className="relative rounded-xl overflow-hidden border border-emerald-900/50 bg-[#0A100D]">
+            {libAvailable ? (
+              <div ref={containerRef} className="w-full h-[320px]" />
+            ) : svgMetrics ? (
+              <svg
+                viewBox={`0 0 ${svgMetrics.W} ${svgMetrics.H}`}
+                className="w-full h-[320px] cursor-crosshair block"
+                onMouseMove={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const rel = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  setSvgHoverIdx(Math.round(rel * (svgMetrics.points.length - 1)));
+                }}
+                onMouseLeave={() => setSvgHoverIdx(null)}
+              >
+                <defs>
+                  <linearGradient id="emAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#10B981" stopOpacity="0.34" />
+                    <stop offset="100%" stopColor="#064E3B" stopOpacity="0.02" />
+                  </linearGradient>
+                </defs>
+                {[0.2, 0.4, 0.6, 0.8].map((f) => (
+                  <line key={f} x1="0" x2={svgMetrics.W} y1={svgMetrics.priceTop + svgMetrics.priceH * f} y2={svgMetrics.priceTop + svgMetrics.priceH * f} stroke="rgba(212,175,55,0.08)" strokeWidth="1" />
+                ))}
+                {chartMode === 'area' ? (
+                  <g>
+                    <path d={svgMetrics.areaPath} fill="url(#emAreaGrad)" />
+                    <path d={svgMetrics.linePath} fill="none" stroke="#10B981" strokeWidth="2.2" />
+                  </g>
+                ) : (
+                  <g>
+                    {svgMetrics.points.map((p, i) => {
+                      const col = p.up ? '#10B981' : '#D4AF37';
+                      const topY = Math.min(p.yO, p.yC);
+                      const bodyH = Math.max(1.5, Math.abs(p.yC - p.yO));
+                      return (
+                        <g key={i}>
+                          <line x1={p.x} x2={p.x} y1={p.yH} y2={p.yL} stroke={col} strokeWidth="1.1" />
+                          <rect x={p.x - svgMetrics.barW / 2} y={topY} width={svgMetrics.barW} height={bodyH} fill={col} rx="0.6" />
+                        </g>
+                      );
+                    })}
+                  </g>
+                )}
+                <g>
+                  {svgMetrics.points.map((p, i) => (
+                    <rect
+                      key={i}
+                      x={p.x - svgMetrics.barW / 2}
+                      y={svgMetrics.volTop + svgMetrics.volH - p.vH}
+                      width={svgMetrics.barW}
+                      height={Math.max(1, p.vH)}
+                      fill={p.up ? 'rgba(16,185,129,0.28)' : 'rgba(212,175,55,0.24)'}
+                    />
+                  ))}
+                </g>
+                {activeSvgPoint && (
+                  <g>
+                    <line x1={activeSvgPoint.x} x2={activeSvgPoint.x} y1="6" y2={svgMetrics.H - 6} stroke="#D4AF37" strokeWidth="1" strokeDasharray="3 3" opacity="0.75" />
+                    <line x1="0" x2={svgMetrics.W} y1={activeSvgPoint.yC} y2={activeSvgPoint.yC} stroke="#D4AF37" strokeWidth="1" strokeDasharray="3 3" opacity="0.55" />
+                    <circle cx={activeSvgPoint.x} cy={activeSvgPoint.yC} r="4" fill="#D4AF37" stroke="#080B09" strokeWidth="1.5" />
+                  </g>
+                )}
+              </svg>
+            ) : null}
+            {normalizedBars.length === 0 && (
+              <div className="absolute inset-0 flex items-center justify-center bg-[#0A100D]/80 text-xs text-emerald-100/60">
+                Awaiting live OHLCV bars for {ticker}...
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    function computeTreemapRects(items, x, y, w, h) {
+      const valid = items.filter((it) => (it.weight || 0) > 0).sort((a, b) => b.weight - a.weight);
+      if (!valid.length || w <= 0 || h <= 0) return [];
+      const total = valid.reduce((s, it) => s + it.weight, 0);
+      if (total <= 0) return [];
+      const out = [];
+      let cx = x, cy = y, cw = w, ch = h;
+      let rem = valid.slice();
+      let remSum = total;
+      while (rem.length > 0) {
+        const horizontal = cw >= ch;
+        const side = horizontal ? ch : cw;
+        let row = [rem[0]];
+        let rowSum = rem[0].weight;
+        const worst = (r, rSum) => {
+          const areaFrac = rSum / remSum;
+          const strip = (horizontal ? cw : ch) * areaFrac;
+          if (strip <= 0) return Infinity;
+          let maxRatio = 0;
+          for (const item of r) {
+            const len = side * (item.weight / rSum);
+            if (len <= 0) continue;
+            const ratio = Math.max(strip / len, len / strip);
+            if (ratio > maxRatio) maxRatio = ratio;
+          }
+          return maxRatio;
+        };
+        let idx = 1;
+        while (idx < rem.length) {
+          const nextRow = [...row, rem[idx]];
+          const nextSum = rowSum + rem[idx].weight;
+          if (worst(nextRow, nextSum) <= worst(row, rowSum)) {
+            row = nextRow;
+            rowSum = nextSum;
+            idx++;
+          } else {
+            break;
+          }
+        }
+        const frac = rowSum / remSum;
+        if (horizontal) {
+          const stripW = cw * frac;
+          let iy = cy;
+          for (const item of row) {
+            const ih = ch * (item.weight / rowSum);
+            out.push({ ...item, rx: cx, ry: iy, rw: stripW, rh: ih });
+            iy += ih;
+          }
+          cx += stripW;
+          cw -= stripW;
+        } else {
+          const stripH = ch * frac;
+          let ix = cx;
+          for (const item of row) {
+            const iw = cw * (item.weight / rowSum);
+            out.push({ ...item, rx: ix, ry: cy, rw: iw, rh: stripH });
+            ix += iw;
+          }
+          cy += stripH;
+          ch -= stripH;
+        }
+        rem = rem.slice(row.length);
+        remSum -= rowSum;
+      }
+      return out;
+    }
+
+    function heatTileStyle(changePct, isCompliantMode) {
+      const pct = Number(changePct || 0);
+      if (isCompliantMode) {
+        if (pct >= 2.5) return { bg: 'linear-gradient(145deg, #059669 0%, #065F46 100%)', border: 'rgba(243, 220, 139, 0.5)' };
+        if (pct >= 0.75) return { bg: 'linear-gradient(145deg, #047857 0%, #064E3B 100%)', border: 'rgba(16, 185, 129, 0.45)' };
+        if (pct > -0.75) return { bg: 'linear-gradient(145deg, #163329 0%, #0C1B16 100%)', border: 'rgba(212, 175, 55, 0.35)' };
+        if (pct > -2.5) return { bg: 'linear-gradient(145deg, #5C2B14 0%, #2D150B 100%)', border: 'rgba(245, 158, 11, 0.45)' };
+        return { bg: 'linear-gradient(145deg, #881337 0%, #4C0519 100%)', border: 'rgba(248, 113, 113, 0.5)' };
+      }
+      if (pct >= 3.0) return { bg: 'linear-gradient(145deg, #15803D 0%, #166534 100%)', border: 'rgba(74, 222, 128, 0.45)' };
+      if (pct >= 1.0) return { bg: 'linear-gradient(145deg, #166534 0%, #14532D 100%)', border: 'rgba(52, 211, 153, 0.35)' };
+      if (pct > 0.15) return { bg: 'linear-gradient(145deg, #1A4731 0%, #102D20 100%)', border: 'rgba(16, 185, 129, 0.28)' };
+      if (pct >= -0.15) return { bg: 'linear-gradient(145deg, #273238 0%, #182024 100%)', border: 'rgba(148, 163, 184, 0.25)' };
+      if (pct > -1.0) return { bg: 'linear-gradient(145deg, #5B2126 0%, #3B1418 100%)', border: 'rgba(248, 113, 113, 0.3)' };
+      if (pct > -3.0) return { bg: 'linear-gradient(145deg, #881D24 0%, #5B1217 100%)', border: 'rgba(248, 113, 113, 0.4)' };
+      return { bg: 'linear-gradient(145deg, #B91C1C 0%, #7F1D1D 100%)', border: 'rgba(252, 165, 165, 0.5)' };
+    }
+
+    function MarketHeatmap({ data, loading, mode, onModeChange, policyMode, onSelectTicker }) {
+      const [hoveredStock, setHoveredStock] = useState(null);
+      const sectors = data?.sectors || [];
+      const sectorRects = useMemo(() => {
+        const items = sectors.map((sec) => ({
+          ...sec,
+          weight: Math.max(1, (sec.stocks || []).reduce((s, st) => s + Math.max(1, st.market_cap_b || 10), 0)),
+        }));
+        return computeTreemapRects(items, 0, 0, 100, 100);
+      }, [sectors]);
+
+      return (
+        <section className="card-teal-grad rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap justify-between items-center gap-4 pb-4 border-b border-teal-800/50">
+            <div className="flex flex-wrap items-center gap-3">
+              <h3 className="font-luxury text-2xl font-bold text-[#F7F2E2] flex items-center gap-2.5">
+                <UiIcon name="layers" className="w-5 h-5 text-[#F3DC8B]" />
+                <span>{mode === 'compliant' ? 'Compliant Stock Market Map' : 'Standard Market Block Map'}</span>
+              </h3>
+              <span className="font-tabular text-xs font-semibold px-2.5 py-1 rounded-full bg-[#080B09]/85 border border-[#D4AF37]/40 text-[#F3DC8B]">
+                {mode === 'compliant' ? `${policyMode} COMPLIANT` : 'S&P / NASDAQ LEADERS'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="hidden sm:flex items-center gap-1 text-[11px] font-tabular text-emerald-100/80">
+                <span>-3%</span>
+                <span className="w-4 h-3 rounded-sm bg-[#B91C1C]"></span>
+                <span className="w-4 h-3 rounded-sm bg-[#7F1D1D]"></span>
+                <span className="w-4 h-3 rounded-sm bg-[#273238]"></span>
+                <span className="w-4 h-3 rounded-sm bg-[#166534]"></span>
+                <span className="w-4 h-3 rounded-sm bg-[#15803D]"></span>
+                <span>+3%</span>
+              </div>
+              <div className="flex gap-1 bg-[#080B09]/90 p-1 rounded-xl border border-teal-900/70 text-xs font-bold">
+                <button
+                  onClick={() => onModeChange('standard')}
+                  className={`px-3.5 py-1.5 rounded-lg transition-all ${mode === 'standard' ? 'bg-gradient-to-r from-[#0F766E] to-[#14B8A6] text-[#04120F] shadow-sm' : 'text-teal-100/75 hover:text-white'}`}
+                >Standard Block Map</button>
+                <button
+                  onClick={() => onModeChange('compliant')}
+                  className={`px-3.5 py-1.5 rounded-lg transition-all ${mode === 'compliant' ? 'bg-gradient-to-r from-[#D4AF37] to-[#F3DC8B] text-[#080B09] shadow-sm' : 'text-teal-100/75 hover:text-white'}`}
+                >Compliant Stock Map</button>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative w-full h-[640px] sm:h-[720px] rounded-xl overflow-hidden bg-[#060908] border border-teal-900/60">
+            {loading ? (
+              <div className="absolute inset-0 flex items-center justify-center text-sm text-teal-100/75 font-tabular">
+                Building live {mode === 'compliant' ? 'Shariah-compliant' : 'market'} block map...
+              </div>
+            ) : sectorRects.length === 0 ? (
+              <div className="absolute inset-0 flex items-center justify-center text-sm text-teal-100/75">
+                No securities available for this map view.
+              </div>
+            ) : (
+              sectorRects.map((sec) => {
+                const stockRects = computeTreemapRects(
+                  (sec.stocks || []).map((st) => ({ ...st, weight: Math.max(1, st.market_cap_b || 10) })),
+                  0, 0, 100, 100
+                );
+                return (
+                  <div
+                    key={sec.sector}
+                    style={{ left: `${sec.rx}%`, top: `${sec.ry}%`, width: `${sec.rw}%`, height: `${sec.rh}%` }}
+                    className="absolute p-[2px]"
+                  >
+                    <div className="w-full h-full flex flex-col bg-[#0A100D] border border-emerald-950/90 rounded-md overflow-hidden">
+                      <div className="px-2 py-0.5 bg-[#070B09] border-b border-emerald-900/60 flex items-center justify-between gap-1 shrink-0">
+                        <span className="text-[11px] font-tabular font-bold uppercase tracking-wider text-[#F3DC8B] truncate">{sec.sector}</span>
+                        <span className="text-[10px] font-tabular text-teal-200/70 shrink-0">{(sec.stocks || []).length}</span>
+                      </div>
+                      <div className="relative flex-1 w-full">
+                        {stockRects.map((st) => {
+                          const sty = heatTileStyle(st.change_pct, mode === 'compliant');
+                          const area = (sec.rw * sec.rh * st.rw * st.rh) / 10000;
+                          const showDetails = area >= 22;
+                          const showScore = mode === 'compliant' && st.score != null && area >= 14;
+                          return (
+                            <button
+                              key={st.ticker}
+                              onClick={() => onSelectTicker(st.ticker)}
+                              onMouseEnter={() => setHoveredStock({ ...st, sector: sec.sector })}
+                              onMouseLeave={() => setHoveredStock(null)}
+                              style={{
+                                left: `${st.rx}%`,
+                                top: `${st.ry}%`,
+                                width: `${st.rw}%`,
+                                height: `${st.rh}%`,
+                                background: sty.bg,
+                                borderColor: sty.border,
+                              }}
+                              className="absolute border p-1 flex flex-col items-center justify-center text-center overflow-hidden transition-all duration-150 hover:z-20 hover:border-[#F3DC8B] hover:brightness-115 focus:outline-none"
+                            >
+                              <span className={`font-tabular font-extrabold text-white leading-none drop-shadow ${area >= 45 ? 'text-lg' : area >= 16 ? 'text-sm' : 'text-[11px]'}`}>{st.ticker}</span>
+                              <span className={`font-tabular font-bold leading-tight mt-0.5 ${st.change_pct >= 0 ? 'text-emerald-100' : 'text-red-100'} ${area >= 45 ? 'text-sm' : 'text-[11px]'}`}>
+                                {st.change_pct != null ? `${st.change_pct >= 0 ? '+' : ''}${Number(st.change_pct).toFixed(2)}%` : '—'}
+                              </span>
+                              {showDetails && <span className="text-[11px] text-white/80 truncate max-w-[92%] mt-0.5">{st.name}</span>}
+                              {showScore && <span className="mt-1 text-[10px] font-tabular font-bold px-1.5 py-0.5 rounded bg-black/45 text-[#F3DC8B] border border-[#D4AF37]/45">{st.score}/100</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+
+            {hoveredStock && (
+              <div className="pointer-events-none absolute bottom-3 right-3 z-30 bg-[#070B09]/95 border border-[#D4AF37]/60 rounded-xl px-4 py-3 shadow-2xl min-w-[230px] backdrop-blur-md">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="font-tabular text-base font-extrabold text-[#F3DC8B]">{hoveredStock.ticker}</span>
+                  <span className={`font-tabular text-sm font-bold ${hoveredStock.change_pct >= 0 ? 'text-emerald-300' : 'text-red-400'}`}>
+                    {hoveredStock.change_pct != null ? `${hoveredStock.change_pct >= 0 ? '+' : ''}${Number(hoveredStock.change_pct).toFixed(2)}%` : 'N/A'}
+                  </span>
+                </div>
+                <div className="text-sm font-semibold text-white truncate mt-0.5">{hoveredStock.name}</div>
+                <div className="text-xs text-teal-200/80 mt-0.5">{hoveredStock.sector}</div>
+                <div className="flex items-center justify-between gap-3 mt-2 pt-2 border-t border-emerald-900/60 font-tabular text-xs text-emerald-100/90">
+                  <span>Price: {hoveredStock.price ? `$${Number(hoveredStock.price).toFixed(2)}` : 'Live'}</span>
+                  <span>Cap: ${Math.round(hoveredStock.market_cap_b || 0)}B</span>
+                </div>
+                {hoveredStock.score != null && (
+                  <div className="mt-1.5 text-xs font-tabular text-emerald-300 font-bold">Shariah Score: {hoveredStock.score}/100</div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      );
+    }
+
+    function App() {
+      const [policyMode, setPolicyMode] = useState('STRICT');
+      const [selectedTicker, setSelectedTicker] = useState('AAPL');
+      const [searchQuery, setSearchQuery] = useState('');
+      const [debouncedQuery, setDebouncedQuery] = useState('');
+      const [isSearchOpen, setIsSearchOpen] = useState(false);
+      const [timeframe, setTimeframe] = useState('1Y');
+      const [chartBars, setChartBars] = useState([]);
+      const [prohibitedOpen, setProhibitedOpen] = useState(false);
+      const [activeCapTab, setActiveCapTab] = useState('large');
+      const [disclaimerDismissed, setDisclaimerDismissed] = useState(() => sessionStorage.getItem('disclaimerDismissed') === 'true');
+      const [dividendInput, setDividendInput] = useState('1000');
+      const [auditedStocksMap, setAuditedStocksMap] = useState({});
+      const [discoveryRows, setDiscoveryRows] = useState([]);
+      const [searchResults, setSearchResults] = useState([]);
+      const [isLoading, setIsLoading] = useState(false);
+      const [backendStatus, setBackendStatus] = useState(null);
+      const [apiError, setApiError] = useState(null);
+      const [analystReviewsCache, setAnalystReviewsCache] = useState({});
+      const [expandedTier, setExpandedTier] = useState(null);
+      const [expandedTile, setExpandedTile] = useState(null);
+      const [newsItems, setNewsItems] = useState([]);
+      const [newsLoading, setNewsLoading] = useState(false);
+      const [newsFilter, setNewsFilter] = useState('all');
+      const [newsAutoScroll, setNewsAutoScroll] = useState(true);
+      const [newsHoverPaused, setNewsHoverPaused] = useState(false);
+      const [approvedAutoScroll, setApprovedAutoScroll] = useState(true);
+      const [approvedHoverPaused, setApprovedHoverPaused] = useState(false);
+      const [heatmapMode, setHeatmapMode] = useState('standard');
+      const [heatmapData, setHeatmapData] = useState({ sectors: [], total_count: 0 });
+      const [heatmapLoading, setHeatmapLoading] = useState(true);
+      const [portfolioData, setPortfolioData] = useState({ holdings: [], summary: { count: 0, total_value: 0, total_cost: 0, total_pnl: 0, total_pnl_pct: 0, compliant_weight_pct: 0, total_dividends_received: 0, total_tathir_due: 0 } });
+      const [pfTicker, setPfTicker] = useState('');
+      const [pfShares, setPfShares] = useState('');
+      const [pfAvgCost, setPfAvgCost] = useState('');
+      const [pfDividends, setPfDividends] = useState('0');
+      const [pfBusy, setPfBusy] = useState(false);
+      const [pfError, setPfError] = useState(null);
+      const [activeView, setActiveView] = useState('home');
+      const [approvedStocks, setApprovedStocks] = useState([]);
+      const [approvedLoading, setApprovedLoading] = useState(true);
+      const [menuOpen, setMenuOpen] = useState(false);
+      const [whitepaperOpen, setWhitepaperOpen] = useState(false);
+      const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
+      const [portfolioOpen, setPortfolioOpen] = useState(false);
+      const [twText, setTwText] = useState('');
+      const searchRef = useRef(null);
+      const heroSearchRef = useRef(null);
+      const cmdInputRef = useRef(null);
+      const menuRef = useRef(null);
+      const newsReelRef = useRef(null);
+      const approvedReelRef = useRef(null);
+
+      useEffect(() => {
+        let cancelled = false;
+        setHeatmapLoading(true);
+        fetch(`/api/market/heatmap?mode=${encodeURIComponent(heatmapMode)}&policy=${encodeURIComponent(policyMode)}`)
+          .then((r) => (r.ok ? r.json() : { sectors: [], total_count: 0 }))
+          .then((d) => { if (!cancelled) setHeatmapData(d); })
+          .catch(() => { if (!cancelled) setHeatmapData({ sectors: [], total_count: 0 }); })
+          .finally(() => { if (!cancelled) setHeatmapLoading(false); });
+        return () => { cancelled = true; };
+      }, [heatmapMode, policyMode]);
+
+      useEffect(() => {
+        if (activeView !== 'home' || !approvedAutoScroll || approvedHoverPaused || approvedLoading || approvedStocks.length < 2) return;
+        let rafId = null;
+        let lastTs = 0;
+        let accum = 0;
+        const tick = (ts) => {
+          const el = approvedReelRef.current;
+          if (el && el.scrollWidth > el.clientWidth + 10) {
+            const half = el.scrollWidth / 2;
+            if (lastTs) {
+              accum += ((ts - lastTs) / 1000) * 110;
+              if (accum >= 1) {
+                const step = Math.floor(accum);
+                accum -= step;
+                if (el.scrollLeft + step >= half) {
+                  el.scrollLeft = el.scrollLeft + step - half;
+                } else {
+                  el.scrollLeft += step;
+                }
+              }
+            }
+            lastTs = ts;
+          }
+          rafId = requestAnimationFrame(tick);
+        };
+        rafId = requestAnimationFrame(tick);
+        return () => { if (rafId) cancelAnimationFrame(rafId); };
+      }, [activeView, approvedAutoScroll, approvedHoverPaused, approvedLoading, approvedStocks.length]);
+
+      useEffect(() => {
+        const onKeyDown = (e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+            e.preventDefault();
+            setCmdPaletteOpen((prev) => !prev);
+          } else if (e.key === 'Escape') {
+            setCmdPaletteOpen(false);
+            setWhitepaperOpen(false);
+            setPortfolioOpen(false);
+            setMenuOpen(false);
+            setExpandedTile(null);
+          }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, []);
+
+      useEffect(() => {
+        if (activeView !== 'detail' || !newsAutoScroll || newsHoverPaused || newsLoading || newsItems.length < 2) return;
+        let rafId = null;
+        let lastTs = 0;
+        let accum = 0;
+        const tick = (ts) => {
+          const el = newsReelRef.current;
+          if (el && el.scrollHeight > el.clientHeight + 8) {
+            if (lastTs) {
+              accum += ((ts - lastTs) / 1000) * 24;
+              if (accum >= 1) {
+                const step = Math.floor(accum);
+                accum -= step;
+                if (el.scrollTop + el.clientHeight >= el.scrollHeight - 2) {
+                  el.scrollTop = 0;
+                } else {
+                  el.scrollTop += step;
+                }
+              }
+            }
+            lastTs = ts;
+          }
+          rafId = requestAnimationFrame(tick);
+        };
+        rafId = requestAnimationFrame(tick);
+        return () => { if (rafId) cancelAnimationFrame(rafId); };
+      }, [activeView, newsAutoScroll, newsHoverPaused, newsLoading, newsItems.length, newsFilter]);
+
+      useEffect(() => {
+        if (activeView !== 'detail' || !activeStock?.ticker) return;
+        let cancelled = false;
+        setNewsLoading(true);
+        setNewsFilter('all');
+        const q = new URLSearchParams({
+          name: activeStock.name || '',
+          cik: activeStock.cik || '',
+        });
+        fetch(`/api/stock/${encodeURIComponent(activeStock.ticker)}/news?${q.toString()}`)
+          .then((r) => (r.ok ? r.json() : { items: [] }))
+          .then((d) => {
+            if (!cancelled) setNewsItems(Array.isArray(d.items) ? d.items : []);
+          })
+          .catch(() => {
+            if (!cancelled) setNewsItems([]);
+          })
+          .finally(() => {
+            if (!cancelled) setNewsLoading(false);
+          });
+        return () => { cancelled = true; };
+      }, [activeView, activeStock?.ticker, activeStock?.name, activeStock?.cik]);
+
+      useEffect(() => {
+        if (cmdPaletteOpen) {
+          setTimeout(() => cmdInputRef.current && cmdInputRef.current.focus(), 40);
+        }
+      }, [cmdPaletteOpen]);
+
+      useEffect(() => {
+        const phrases = ['Can I buy AAPL?', 'Is NVDA permissible?', 'Is COST halal?', 'Check TM debt ratio...', 'Audit MSFT ethics...'];
+        let pIdx = 0, cIdx = 0, deleting = false, timer = null;
+        const tick = () => {
+          const cur = phrases[pIdx];
+          if (!deleting) {
+            cIdx++;
+            setTwText(cur.slice(0, cIdx));
+            if (cIdx === cur.length) { deleting = true; timer = setTimeout(tick, 1400); return; }
+          } else {
+            cIdx--;
+            setTwText(cur.slice(0, cIdx));
+            if (cIdx === 0) { deleting = false; pIdx = (pIdx + 1) % phrases.length; }
+          }
+          timer = setTimeout(tick, deleting ? 32 : 62);
+        };
+        timer = setTimeout(tick, 250);
+        return () => clearTimeout(timer);
+      }, []);
+
+      const dismissDisclaimer = () => { setDisclaimerDismissed(true); sessionStorage.setItem('disclaimerDismissed', 'true'); };
+      const reopenDisclaimer = () => { setDisclaimerDismissed(false); sessionStorage.removeItem('disclaimerDismissed'); };
+
+      const handleSelectTicker = useCallback(async (sym, forceRefresh = false) => {
+        const clean = sym.trim().toUpperCase();
+        if (!clean) return;
+        setIsSearchOpen(false);
+        setCmdPaletteOpen(false);
+        setPortfolioOpen(false);
+        setSearchQuery('');
+        setApiError(null);
+        setSelectedTicker(clean);
+        setActiveView('detail');
+        setTimeframe('1Y');
+    setProhibitedOpen(false);
+        setIsLoading(true);
+        if (forceRefresh) {
+          setAnalystReviewsCache((prev) => {
+            const next = { ...prev };
+            Object.keys(next).forEach((k) => { if (k.startsWith(clean + '_')) delete next[k]; });
+            return next;
+          });
+        }
+        try {
+          const url = `${API_BASE_URL}/api/stock/${encodeURIComponent(clean)}${forceRefresh ? '?refresh=true' : ''}`;
+          const resp = await fetchWithTimeout(url);
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            setApiError(err.detail || `HTTP ${resp.status} for ${clean}`);
+            return;
+          }
+          const data = await resp.json();
+          const rec = buildStockRecordFromBackend(data);
+          rec._forceReviewRefresh = forceRefresh;
+          setAuditedStocksMap((prev) => ({ ...prev, [clean]: rec }));
+          setChartBars(rec.historicalBars || []);
+        } catch (err) {
+          setApiError(err?.message || 'Backend error');
+        } finally {
+          setIsLoading(false);
+        }
+      }, []);
+
+      const handleTimeframeChange = async (tf) => {
+        setTimeframe(tf);
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/stock/${encodeURIComponent(selectedTicker)}/chart?tf=${tf}`);
+          if (r.ok) {
+            const j = await r.json();
+            if (Array.isArray(j.bars)) setChartBars(j.bars);
+          }
+        } catch (_) {}
+      };
+
+      useEffect(() => {
+    fetchWithTimeout(`${API_BASE_URL}/api/health`)
+      .then((r) => r.json().then((j) => r.ok ? setBackendStatus(`Live: yfinance + Tickerbot (${j.quarter})`) : setApiError(j.detail)))
+      .catch(() => setApiError('Backend health check failed'));
+  }, []);
+
+  useEffect(() => {
+    setApprovedLoading(true);
+    fetchWithTimeout(`${API_BASE_URL}/api/approved?mode=${policyMode}`, {}, 25000)
+      .then((r) => r.ok ? r.json() : null)
+      .then((j) => { if (j?.results) setApprovedStocks(j.results); })
+      .catch(() => {})
+      .finally(() => setApprovedLoading(false));
+  }, [policyMode]);
+
+      const refreshPortfolio = useCallback(async () => {
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/portfolio`);
+          if (r.ok) {
+            const j = await r.json();
+            setPortfolioData(j);
+          }
+        } catch (_) {}
+      }, []);
+
+      useEffect(() => {
+        refreshPortfolio();
+      }, [refreshPortfolio]);
+
+      const handleSaveHolding = async (e) => {
+        e.preventDefault();
+        setPfError(null);
+        const sym = (pfTicker || selectedTicker).trim().toUpperCase();
+        const sh = parseFloat(pfShares);
+        const cost = parseFloat(pfAvgCost);
+        const div = parseFloat(pfDividends || '0');
+        if (!sym || !(sh > 0) || !(cost >= 0) || !(div >= 0)) {
+          setPfError('Enter a ticker, shares > 0, and non-negative cost/dividends.');
+          return;
+        }
+        setPfBusy(true);
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/portfolio/holdings`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticker: sym, shares: sh, avg_cost: cost, dividends_received: div })
+          }, 20000);
+          if (!r.ok) {
+            const err = await r.json().catch(() => ({}));
+            setPfError(err.detail || 'Could not save holding.');
+          } else {
+            setPortfolioData(await r.json());
+            setPfTicker('');
+            setPfShares('');
+            setPfAvgCost('');
+            setPfDividends('0');
+          }
+        } catch (err) {
+          setPfError(err?.message || 'Failed to save holding.');
+        } finally {
+          setPfBusy(false);
+        }
+      };
+
+      const handleDeleteHolding = async (sym) => {
+        setPfBusy(true);
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/portfolio/holdings/${encodeURIComponent(sym)}`, { method: 'DELETE' });
+          if (r.ok) setPortfolioData(await r.json());
+        } finally {
+          setPfBusy(false);
+        }
+      };
+
+      useEffect(() => {
+        fetchWithTimeout(`${API_BASE_URL}/api/discovery?cap=${activeCapTab}`)
+          .then((r) => r.ok ? r.json() : null)
+          .then((j) => j?.results && setDiscoveryRows(j.results))
+          .catch(() => {});
+      }, [activeCapTab]);
+
+      useEffect(() => {
+        const t = setTimeout(() => setDebouncedQuery(searchQuery.trim()), 280);
+        return () => clearTimeout(t);
+      }, [searchQuery]);
+
+      useEffect(() => {
+        if (!debouncedQuery) { setSearchResults([]); return; }
+        fetchWithTimeout(`${API_BASE_URL}/api/search?q=${encodeURIComponent(debouncedQuery)}`)
+          .then((r) => r.ok ? r.json() : null)
+          .then((j) => setSearchResults(j?.results || []))
+          .catch(() => setSearchResults([]));
+      }, [debouncedQuery]);
+
+      useEffect(() => {
+        const onDown = (e) => {
+          const inHeaderSearch = searchRef.current && searchRef.current.contains(e.target);
+          const inHeroSearch = heroSearchRef.current && heroSearchRef.current.contains(e.target);
+          if (!inHeaderSearch && !inHeroSearch) setIsSearchOpen(false);
+          if (menuRef.current && !menuRef.current.contains(e.target)) setMenuOpen(false);
+        };
+        document.addEventListener('mousedown', onDown);
+        return () => document.removeEventListener('mousedown', onDown);
+      }, []);
+
+      const activeStock = auditedStocksMap[selectedTicker] || buildStockRecordFromBackend({ ticker: selectedTicker, company_name: selectedTicker });
+      const baseEval = useMemo(() => evaluateDeterministicAudit(activeStock, policyMode, null), [activeStock, policyMode]);
+      const cacheKey = `${activeStock.ticker}_${policyMode}_${baseEval.overallStatus}`;
+
+      useEffect(() => {
+        if (!auditedStocksMap[selectedTicker] || analystReviewsCache[cacheKey]) return;
+        const refreshQs = activeStock._forceReviewRefresh ? '?refresh=true' : '';
+        fetchWithTimeout(`${API_BASE_URL}/api/review${refreshQs}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ticker: activeStock.ticker,
+            company_name: activeStock.name,
+            sector: activeStock.sector,
+            industry: activeStock.industry,
+            description: activeStock.description,
+            policy_mode: policyMode,
+            overall_status: baseEval.overallStatus,
+            total_score: baseEval.totalScore,
+            impure_revenue_pct: activeStock.tier1.impureRevenueRatioPct,
+            debt_ratio_pct: activeStock.tier2.debtRatio36mPct,
+            cash_ratio_pct: activeStock.tier2.cashRatio36mPct,
+            dod_ratio_pct: activeStock.tier3.dodRatioPct,
+            sipri_match: activeStock.tier3.sipriMatch,
+            kinetic_dod_usd: activeStock.tier3.kineticDodUsd,
+            pac_disbursements_4yr_usd: activeStock.tier3.pacDisbursements4yrUsd,
+            pac_api_checked: activeStock.tier3.pacApiChecked,
+            lda_flag: activeStock.tier3.ldaFlag,
+            lda_api_checked: activeStock.tier3.ldaApiChecked,
+            geopolitical_reason: activeStock.tier3.geopoliticalFlag?.summary || null,
+            hard_gate_reasons: baseEval.hardGateReasons
+          })
+        }, 25000)
+          .then((r) => r.ok ? r.json() : null)
+          .then((rev) => { if (rev) setAnalystReviewsCache((prev) => ({ ...prev, [cacheKey]: rev })); })
+          .catch(() => {});
+      }, [selectedTicker, auditedStocksMap, cacheKey, baseEval, activeStock, policyMode]);
+
+      const currentReview = analystReviewsCache[cacheKey] || {
+        summaryText: isLoading ? 'Running Three-Tier whitepaper audit...' : 'Generating grounded compliance summary...',
+        provider: 'AUDITMAL_ENGINE',
+        aiGeopoliticalFlag: null,
+        cached: activeStock.fromCache
+      };
+
+      const activeEval = useMemo(
+        () => evaluateDeterministicAudit(activeStock, policyMode, currentReview),
+        [activeStock, policyMode, currentReview]
+      );
+
+      const fmtUsd = (v) => v == null ? 'N/A' : v >= 1e12 ? `$${(v/1e12).toFixed(2)}T` : v >= 1e9 ? `$${(v/1e9).toFixed(2)}B` : v >= 1e6 ? `$${(v/1e6).toFixed(1)}M` : `$${Number(v).toLocaleString()}`;
+      const divNum = Math.max(0, parseFloat(dividendInput) || 0);
+      const impureRatio = activeStock.tier1.impureRevenueRatioPct || 0;
+      const tathirAmtNum = divNum * (impureRatio / 100);
+      const tathirAmt = tathirAmtNum.toFixed(2);
+      const netPurifiedDiv = Math.max(0, divNum - tathirAmtNum);
+      const statusBadgeClasses = (st) => {
+        if (st === 'NON_COMPLIANT') return 'bg-red-950/70 text-red-300 border border-red-500/40';
+        if (st === 'DOUBTFUL_AUDIT_REQUIRED') return 'bg-amber-950/70 text-amber-300 border border-amber-500/40';
+        return 'bg-[#064E3B]/70 text-emerald-300 border border-[#10B981]/45';
+      };
+
+      return (
+        <div className="min-h-screen bg-[#080B09] text-[#E7EFEA] flex flex-col relative">
+          <GirihBackground />
+          {!disclaimerDismissed && (
+            <div className="relative z-50 bg-[#0F1612] border-b border-[#D4AF37]/35 px-4 py-2 text-[11px] flex justify-between items-center gap-3 text-[#E9CE73]">
+              <span><strong className="text-[#D4AF37] uppercase tracking-wider mr-1.5">Informational &amp; Fiqh Research Only:</strong> All compliance scores, financial ratios, and market data are for educational and religious screening research only — not financial, investment, legal, or tax advice.</span>
+              <button onClick={dismissDisclaimer} className="px-2 py-0.5 rounded hover:bg-[#D4AF37]/15 text-[#D4AF37] font-bold transition-colors" aria-label="Dismiss disclaimer">✕</button>
+            </div>
+          )}
+          <header className="sticky top-0 z-40 backdrop-blur-xl bg-[#080B09]/88 border-b border-[#D4AF37]/20">
+            <div className="w-full max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+              <button onClick={() => setActiveView('home')} className="flex items-center gap-3 text-left group shrink-0">
+                <RubElHizbBrandMark size={38} />
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-luxury text-2xl font-bold tracking-wide gold-text-grad leading-none">AuditMAL</span>
+                    <span className="hidden sm:inline-block text-[9px] font-tabular uppercase tracking-[0.18em] px-2 py-0.5 rounded-full bg-[#D4AF37]/12 text-[#E9CE73] border border-[#D4AF37]/35">WP v1.0</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10px] text-emerald-200/60 mt-0.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] inline-block" />
+                    <span>{backendStatus || 'AAOIFI 21/59 • Private-Wealth Screener'}</span>
+                  </div>
+                </div>
+              </button>
+
+              <button
+                onClick={() => setCmdPaletteOpen(true)}
+                className="flex-1 max-w-md flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-emerald-900/70 hover:border-[#D4AF37]/50 text-xs text-emerald-100/60 transition-all shadow-inner"
+              >
+                <span className="flex items-center gap-2 truncate">
+                  <svg className="w-4 h-4 text-[#D4AF37] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z" /></svg>
+                  <span className="truncate">Search ticker, company, or ETF...</span>
+                </span>
+                <kbd className="hidden sm:inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-[#080B09] border border-[#D4AF37]/30 text-[10px] font-tabular text-[#E9CE73] shrink-0">⌘K</kbd>
+              </button>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="hidden md:flex items-center bg-[#0F1612] p-1 rounded-xl border border-emerald-900/70 text-[11px] font-semibold">
+                  <button onClick={() => setPolicyMode('STRICT')} className={`px-3 py-1 rounded-lg transition-all ${policyMode === 'STRICT' ? 'bg-gradient-to-r from-[#D4AF37] to-[#B89228] text-[#080B09] shadow-sm' : 'text-emerald-100/70 hover:text-white'}`}>Strict</button>
+                  <button onClick={() => setPolicyMode('STANDARD')} className={`px-3 py-1 rounded-lg transition-all ${policyMode === 'STANDARD' ? 'bg-gradient-to-r from-[#D4AF37] to-[#B89228] text-[#080B09] shadow-sm' : 'text-emerald-100/70 hover:text-white'}`}>Standard</button>
+                </div>
+                <button
+                  onClick={() => setWhitepaperOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/35 hover:border-[#D4AF37]/70 text-xs font-semibold text-[#E9CE73] transition-all"
+                  title="Read &amp; Download Screening Whitepaper (PDF)"
+                >
+                  <UiIcon name="file-text" className="w-4 h-4 text-[#D4AF37]" />
+                  <span className="hidden lg:inline">Whitepaper</span>
+                </button>
+                <button
+                  onClick={() => { refreshPortfolio(); setPortfolioOpen(true); }}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#064E3B]/55 hover:bg-[#064E3B]/85 border border-[#10B981]/35 hover:border-[#D4AF37]/55 text-xs font-semibold text-emerald-100 transition-all"
+                >
+                  <svg className="w-4 h-4 text-[#D4AF37]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" /></svg>
+                  <span className="hidden sm:inline">Portfolio</span>
+                  <span className="font-tabular text-[10px] px-1.5 py-0.5 rounded-full bg-[#080B09]/80 text-[#E9CE73] border border-[#D4AF37]/35">{portfolioData.summary?.count || 0}</span>
+                </button>
+                <div ref={menuRef} className="relative">
+                  <button onClick={() => setMenuOpen((o) => !o)} className="p-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-emerald-900/70 hover:border-[#D4AF37]/50 text-emerald-100/80 hover:text-[#D4AF37] transition-colors" title="Whitepaper &amp; Legal" aria-label="Open menu">
+                    <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.9"><path strokeLinecap="round" strokeLinejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" /></svg>
+                  </button>
+                  {menuOpen && (
+                    <div className="anim-fade absolute right-0 mt-2 w-64 bg-[#0F1612] text-[#E7EFEA] rounded-xl shadow-2xl border border-[#D4AF37]/35 py-1.5 z-50 text-xs">
+                      <div className="md:hidden px-3 py-2 border-b border-emerald-900/50 flex gap-1.5">
+                        <button onClick={() => setPolicyMode('STRICT')} className={`flex-1 py-1 rounded-lg font-semibold ${policyMode === 'STRICT' ? 'bg-[#D4AF37] text-[#080B09]' : 'bg-[#080B09] text-emerald-100/70'}`}>Strict</button>
+                        <button onClick={() => setPolicyMode('STANDARD')} className={`flex-1 py-1 rounded-lg font-semibold ${policyMode === 'STANDARD' ? 'bg-[#D4AF37] text-[#080B09]' : 'bg-[#080B09] text-emerald-100/70'}`}>Standard</button>
+                      </div>
+                      <button onClick={() => { setMenuOpen(false); setWhitepaperOpen(true); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 font-medium text-[#E9CE73] flex items-center gap-2.5"><span>◆</span> Full Screening Whitepaper (v1.0)</button>
+                      <button onClick={() => { setMenuOpen(false); reopenDisclaimer(); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100/80 flex items-center gap-2.5"><span>⚖</span> Legal &amp; Shariah Disclaimer</button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </header>
+
+          {cmdPaletteOpen && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-start justify-center pt-[12vh] px-4" onClick={() => setCmdPaletteOpen(false)}>
+              <div className="anim-fade w-full max-w-xl rounded-2xl bg-[#0F1612] border border-[#D4AF37]/45 shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center gap-3 px-4 py-3.5 border-b border-emerald-900/60">
+                  <svg className="w-4 h-4 text-[#D4AF37]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z" /></svg>
+                  <input
+                    ref={cmdInputRef}
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleSelectTicker(searchResults[0]?.ticker || searchQuery); } }}
+                    placeholder="Type ticker or company name (AAPL, COST, TSM, SPY, JPM)..."
+                    className="flex-1 bg-transparent text-sm text-white placeholder-emerald-100/40 focus:outline-none"
+                  />
+                  <kbd className="text-[10px] font-tabular px-1.5 py-0.5 rounded bg-[#080B09] border border-emerald-900/70 text-emerald-100/60">ESC</kbd>
+                </div>
+                <div className="max-h-80 overflow-y-auto divide-y divide-emerald-950/80">
+                  {!debouncedQuery ? (
+                    <div className="p-4 space-y-3">
+                      <div className="text-[10px] uppercase tracking-[0.2em] text-[#D4AF37]/80 font-semibold">Quick Audit Benchmarks</div>
+                      <div className="flex flex-wrap gap-2">
+                        {['AAPL', 'COST', 'TSM', 'AMD', 'NVDA', 'JPM', 'SPY', 'LMT'].map((t) => (
+                          <button key={t} onClick={() => handleSelectTicker(t)} className="px-3 py-1.5 rounded-lg bg-[#080B09] hover:bg-[#064E3B]/50 border border-emerald-900/70 hover:border-[#D4AF37]/50 font-tabular text-xs font-semibold text-emerald-100 transition-colors">{t}</button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : searchResults.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-emerald-100/55">No cached match — press <strong className="text-[#E9CE73]">Enter</strong> to run a live lookup.</div>
+                  ) : searchResults.map((item) => (
+                    <button key={item.ticker} onClick={() => handleSelectTicker(item.ticker)} className="w-full px-4 py-3 text-left hover:bg-[#064E3B]/35 flex items-center justify-between gap-3 transition-colors">
+                      <div className="min-w-0 flex items-center gap-2.5"><TickerEmblem ticker={item.ticker} size={26} /><span className="font-tabular font-bold text-sm text-[#E9CE73] shrink-0">{item.ticker}</span><span className="text-xs text-emerald-50/90 truncate">{item.name}</span></div>
+                      <span className="text-[10px] font-tabular px-2 py-0.5 rounded-full bg-[#064E3B]/50 border border-[#10B981]/30 text-emerald-300 shrink-0">{item.exchange || item.asset_type || 'CS'}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {whitepaperOpen && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setWhitepaperOpen(false)}>
+              <div className="anim-fade bg-[#0F1612] rounded-2xl max-w-2xl w-full max-h-[85vh] overflow-y-auto p-6 border border-[#D4AF37]/50 shadow-2xl space-y-4 text-xs text-emerald-100/80 leading-relaxed" onClick={(e) => e.stopPropagation()}>
+                <div className="flex justify-between items-center pb-3 border-b border-emerald-900/60">
+                  <div>
+                    <h2 className="font-luxury text-2xl font-bold gold-text-grad">Shariah &amp; Ethical Screening Methodology (v1.0)</h2>
+                    <p className="text-[11px] text-emerald-200/60">AAOIFI Standard No. 21/59 + Three-Tier Institutional Audit</p>
+                  </div>
+                  <button onClick={() => setWhitepaperOpen(false)} className="px-2.5 py-1 rounded-lg bg-[#080B09] hover:bg-emerald-950 border border-emerald-900/70 font-bold text-[#D4AF37]">✕</button>
+                </div>
+                <div className="p-4 rounded-xl bg-gradient-to-r from-[#064E3B]/35 via-[#0A100D] to-[#D4AF37]/10 border border-[#D4AF37]/40 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="p-2.5 rounded-xl bg-[#D4AF37]/15 border border-[#D4AF37]/40 shrink-0"><UiIcon name="file-text" className="w-5 h-5 text-[#F3DC8B]" /></div>
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm text-white truncate">Official Methodology Whitepaper (PDF)</div>
+                      <div className="text-[11px] text-emerald-100/65">Complete Fiqh justification, XBRL taxonomy, Istifta briefs &amp; JSON rulebook</div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <a
+                      href="/api/whitepaper/pdf"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#080B09] hover:bg-[#131D17] border border-emerald-900/80 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"
+                    >
+                      <UiIcon name="external-link" className="w-3.5 h-3.5 text-[#D4AF37]" />
+                      <span>View PDF</span>
+                    </a>
+                    <a
+                      href="/api/whitepaper/pdf?download=1"
+                      download="AuditMAL_Whitepaper_v1.0.pdf"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-xs font-bold text-[#080B09] shadow-sm transition-all"
+                    >
+                      <UiIcon name="download" className="w-3.5 h-3.5" />
+                      <span>Download PDF</span>
+                    </a>
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#0A100D] border border-emerald-900/50">
+                  <h4 className="font-semibold text-sm text-[#E9CE73] mb-1">Tier 1 — Core Business &amp; Revenue Purity (35 pts)</h4>
+                  <p>0% tolerance for conventional banking/insurance, alcohol, gambling, tobacco/cannabis, pork, adult entertainment, preferred shares, and kinetic weapons. Incidental non-permissible and interest income must remain strictly below <strong className="text-white">5.00%</strong> of total revenue (hidden interest checked via SEC EDGAR XBRL when cash &gt; $50M).</p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#0A100D] border border-emerald-900/50">
+                  <h4 className="font-semibold text-sm text-[#E9CE73] mb-1">Tier 2 — Balance Sheet Riba &amp; Liquidity (35 pts)</h4>
+                  <p>Interest-bearing debt and cash + short-term marketable securities must each remain below <strong className="text-white">30.00%</strong> of the trailing <strong className="text-white">36-Month Average Market Capitalization</strong>. Per Istifta #4, ASC 842 operating lease liabilities are excluded as Ijarah.</p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#0A100D] border border-emerald-900/50">
+                  <h4 className="font-semibold text-sm text-[#E9CE73] mb-1">Tier 3 — Defense, PAC &amp; Geopolitical Ethics (30 pts)</h4>
+                  <p>0% tolerance for SIPRI Top 100 arms makers, FPDS kinetic weapons (PSC 10–14), conflict-zone surveillance/occupation complicity, and anti-Islamic PAC/lobbying disbursements (4-year OpenFEC &amp; Senate LDA lookback). Dual-use military cloud/IT contracts are capped at <strong className="text-white">&lt;1.00%</strong> of revenue.</p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#0A100D] border border-[#D4AF37]/25">
+                  <h4 className="font-semibold text-sm text-[#E9CE73] mb-1">Tathir (Dividend Purification)</h4>
+                  <p>Shareholders purify dividends received by multiplying them by the company's impure revenue ratio (<code className="font-tabular text-emerald-300">Dividends × Impure Revenue %</code>) and donating that amount to charity.</p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {portfolioOpen && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-end" onClick={() => setPortfolioOpen(false)}>
+              <div className="anim-fade w-full max-w-3xl h-full bg-[#0B110E] border-l border-[#D4AF37]/35 shadow-2xl overflow-y-auto p-6 space-y-6" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center justify-between pb-4 border-b border-emerald-900/60">
+                  <div>
+                    <h2 className="font-luxury text-2xl font-bold gold-text-grad">Private Portfolio Vault &amp; Combined Tathir</h2>
+                    <p className="text-xs text-emerald-200/60">Saved locally in SQLite • Live P&amp;L, compliant weight &amp; Shariah purification</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button onClick={refreshPortfolio} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#064E3B]/50 hover:bg-[#064E3B] text-emerald-200 border border-[#10B981]/35">↻ Refresh</button>
+                    <button onClick={() => setPortfolioOpen(false)} className="px-2.5 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold">✕</button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-tabular items-stretch">
+                  <div className="obsidian-card tile-hover h-full flex flex-col justify-between rounded-xl p-3.5"><span className="text-[10px] font-sans uppercase tracking-wider text-emerald-200/55 block">Total Value</span><strong className="text-lg text-white mt-1 block">${(portfolioData.summary?.total_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></div>
+                  <div className="obsidian-card tile-hover h-full flex flex-col justify-between rounded-xl p-3.5"><span className="text-[10px] font-sans uppercase tracking-wider text-emerald-200/55 block">Unrealized P&amp;L</span><strong className={`text-lg mt-1 block ${(portfolioData.summary?.total_pnl || 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{(portfolioData.summary?.total_pnl || 0) >= 0 ? '+' : ''}${(portfolioData.summary?.total_pnl || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong><span className="text-[10px] text-emerald-100/50">({(portfolioData.summary?.total_pnl_pct || 0).toFixed(2)}%)</span></div>
+                  <div className="obsidian-card tile-hover h-full flex flex-col justify-between rounded-xl p-3.5"><span className="text-[10px] font-sans uppercase tracking-wider text-emerald-200/55 block">Compliant Weight</span><strong className="text-lg text-emerald-300 mt-1 block">{(portfolioData.summary?.compliant_weight_pct || 0).toFixed(1)}%</strong></div>
+                  <div className="obsidian-card-gold tile-hover h-full flex flex-col justify-between rounded-xl p-3.5"><span className="text-[10px] font-sans uppercase tracking-wider text-[#E9CE73] block">Combined Tathir</span><strong className="text-lg text-[#F3DC8B] mt-1 block">${(portfolioData.summary?.total_tathir_due || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></div>
+                </div>
+                <form onSubmit={handleSaveHolding} className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end bg-[#0F1612] p-4 rounded-xl border border-emerald-900/60 text-xs">
+                  <div><label className="block text-[10px] uppercase tracking-wider text-emerald-200/60 mb-1">Ticker</label><input value={pfTicker} onChange={(e) => setPfTicker(e.target.value.toUpperCase())} placeholder={selectedTicker} className="w-full px-2.5 py-2 rounded-lg border border-emerald-900/80 bg-[#080B09] text-white font-tabular font-semibold focus:outline-none focus:border-[#D4AF37]" /></div>
+                  <div><label className="block text-[10px] uppercase tracking-wider text-emerald-200/60 mb-1">Shares</label><input type="number" step="any" min="0.0001" value={pfShares} onChange={(e) => setPfShares(e.target.value)} placeholder="10" className="w-full px-2.5 py-2 rounded-lg border border-emerald-900/80 bg-[#080B09] text-white font-tabular focus:outline-none focus:border-[#D4AF37]" /></div>
+                  <div><label className="block text-[10px] uppercase tracking-wider text-emerald-200/60 mb-1">Avg Cost ($)</label><input type="number" step="any" min="0" value={pfAvgCost} onChange={(e) => setPfAvgCost(e.target.value)} placeholder={activeStock.price ? activeStock.price.toFixed(2) : '150'} className="w-full px-2.5 py-2 rounded-lg border border-emerald-900/80 bg-[#080B09] text-white font-tabular focus:outline-none focus:border-[#D4AF37]" /></div>
+                  <div><label className="block text-[10px] uppercase tracking-wider text-emerald-200/60 mb-1">Dividends ($)</label><input type="number" step="any" min="0" value={pfDividends} onChange={(e) => setPfDividends(e.target.value)} placeholder="0" className="w-full px-2.5 py-2 rounded-lg border border-emerald-900/80 bg-[#080B09] text-white font-tabular focus:outline-none focus:border-[#D4AF37]" /></div>
+                  <div className="col-span-2 flex gap-2">
+                    <button type="button" onClick={() => { setPfTicker(selectedTicker); if (activeStock.price) setPfAvgCost(activeStock.price.toFixed(2)); }} className="px-2.5 py-2 rounded-lg border border-[#D4AF37]/35 bg-[#080B09] hover:bg-[#D4AF37]/10 font-tabular text-[11px] text-[#E9CE73] whitespace-nowrap">Use {selectedTicker}</button>
+                    <button type="submit" disabled={pfBusy} className="flex-1 px-3 py-2 rounded-lg bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white font-semibold disabled:opacity-60">{pfBusy ? 'Saving...' : 'Save'}</button>
+                  </div>
+                </form>
+                {pfError && <div className="text-xs text-red-300 bg-red-950/60 border border-red-500/40 rounded-lg px-3 py-2">{pfError}</div>}
+                {portfolioData.holdings?.length > 0 ? (
+                  <div className="overflow-x-auto rounded-xl border border-emerald-900/60 bg-[#0F1612]">
+                    <table className="w-full text-xs text-left border-collapse font-tabular">
+                      <thead>
+                        <tr className="border-b border-emerald-900/60 text-emerald-200/55 uppercase text-[10px] tracking-wider">
+                          <th className="py-3 pl-4 pr-2">Asset</th><th className="py-3 px-2 text-right">Shares</th><th className="py-3 px-2 text-right">Live</th><th className="py-3 px-2 text-right">Value</th><th className="py-3 px-2 text-right">P&amp;L</th><th className="py-3 px-2">Status</th><th className="py-3 px-2 text-right">Tathir</th><th className="py-3 pr-3 text-right"></th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-emerald-950/80">
+                        {portfolioData.holdings.map((h) => (
+                          <tr key={h.ticker} className="hover:bg-[#064E3B]/20 transition-colors">
+                            <td className="py-3 pl-4 pr-2"><button onClick={() => handleSelectTicker(h.ticker)} className="font-bold text-[#E9CE73] hover:underline">{h.ticker}</button><div className="text-[11px] font-sans text-emerald-100/55 truncate max-w-[130px]">{h.company_name}</div></td>
+                            <td className="py-3 px-2 text-right">{h.shares}</td>
+                            <td className="py-3 px-2 text-right">${h.current_price.toFixed(2)}</td>
+                            <td className="py-3 px-2 text-right font-semibold text-white">${h.market_value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                            <td className={`py-3 px-2 text-right font-semibold ${h.unrealized_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{h.unrealized_pnl >= 0 ? '+' : ''}${h.unrealized_pnl.toFixed(2)}<span className="block text-[10px] opacity-75">{h.unrealized_pnl_pct.toFixed(1)}%</span></td>
+                            <td className="py-3 px-2"><span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${statusBadgeClasses(h.compliance_status)}`}>{h.compliance_status.replace(/_/g, ' ')}</span></td>
+                            <td className="py-3 px-2 text-right text-[#E9CE73] font-semibold">${h.tathir_due.toFixed(2)}<span className="block text-[10px] text-emerald-100/45">{h.impure_revenue_pct != null ? `${h.impure_revenue_pct.toFixed(2)}%` : 'N/A'}</span></td>
+                            <td className="py-3 pr-3 text-right"><button onClick={() => handleDeleteHolding(h.ticker)} className="text-emerald-100/40 hover:text-red-400 font-bold px-1.5" title="Remove holding">✕</button></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="text-xs text-emerald-100/55 text-center py-8 bg-[#0F1612] rounded-xl border border-dashed border-emerald-900/70">No holdings saved yet. Add a position above to track live P&amp;L, compliance weight, and combined Tathir purification.</div>
+                )}
+              </div>
+            </div>
+          )}
+
+          <main className="relative z-10 w-full max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 flex-1">
+            {apiError && <div className="bg-amber-950/50 border border-[#D4AF37]/50 rounded-xl px-4 py-2.5 text-xs text-[#F3DC8B]"><strong className="mr-1.5">Notice:</strong>{apiError}</div>}
+            {activeView === 'home' ? (
+              <div className="space-y-6 anim-fade">
+                <section className="obsidian-card-gold tile-hover rounded-3xl p-6 sm:p-8 relative z-30">
+                  <div className="absolute inset-0 overflow-hidden rounded-3xl pointer-events-none"><div className="absolute -right-10 -top-10 opacity-10"><RubElHizbBrandMark size={220} /></div></div>
+                  <div className="relative z-10 grid grid-cols-1 lg:grid-cols-[1.45fr_1fr] gap-6 items-stretch text-left">
+                    <div className="flex flex-col justify-between space-y-4">
+                      <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-gradient-to-r from-[#064E3B]/70 to-[#0F766E]/50 border border-[#D4AF37]/45 text-[#F3DC8B] text-xs font-tabular uppercase tracking-[0.16em] w-fit">AAOIFI Standard 21 / 59</span>
+                      <h2 className="font-luxury text-3xl sm:text-5xl font-bold text-[#F7F2E2] min-h-[3.25rem] tracking-tight">{twText}<span className="tw-caret"></span></h2>
+                      <p className="text-sm sm:text-base text-emerald-50/80 max-w-2xl leading-relaxed">Instant Three-Tier Shariah screening across revenue purity, Riba ratios, SEC EDGAR filings, and ethical hard gates.</p>
+                      <div ref={heroSearchRef} className="relative w-full max-w-2xl pt-1 text-left">
+                        <div className="relative flex items-center">
+                          <svg className="w-5 h-5 text-[#D4AF37] absolute left-4 pointer-events-none" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z" /></svg>
+                          <input
+                            value={searchQuery}
+                            onFocus={() => setIsSearchOpen(true)}
+                            onChange={(e) => { setSearchQuery(e.target.value); setIsSearchOpen(true); }}
+                            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleSelectTicker(searchResults[0]?.ticker || searchQuery); } }}
+                            placeholder="Search any stock or ETF (AAPL, COST, TSM, NVDA, SPY)..."
+                            className="w-full pl-12 pr-20 py-4 rounded-2xl bg-[#080B09]/95 border border-[#D4AF37]/45 text-base text-white placeholder-emerald-100/50 focus:outline-none focus:border-[#D4AF37] shadow-[0_10px_30px_rgba(0,0,0,0.45)]"
+                          />
+                          <span className="absolute right-4 text-xs font-tabular px-2.5 py-1 rounded bg-[#0F1612] border border-[#D4AF37]/35 text-[#F3DC8B]">⌘K</span>
+                        </div>
+                        {isSearchOpen && (
+                          <div className="absolute left-0 right-0 mt-2 bg-[#0F1612] text-white rounded-2xl shadow-2xl border border-[#D4AF37]/40 max-h-80 overflow-y-auto z-50 divide-y divide-emerald-950/80">
+                            {searchResults.length === 0 ? (
+                              <div className="p-4 text-sm text-emerald-100/70 text-center">{debouncedQuery ? 'No matching stocks — press Enter for live lookup' : 'Type a ticker or company name'}</div>
+                            ) : searchResults.map((item) => (
+                              <button key={item.ticker} onClick={() => handleSelectTicker(item.ticker)} className="w-full px-4 py-3 text-left hover:bg-[#064E3B]/45 flex justify-between items-center gap-3 transition-colors">
+                                <div className="min-w-0 flex items-center gap-2.5"><TickerEmblem ticker={item.ticker} size={28} /><span className="font-tabular font-bold text-sm text-[#F3DC8B] shrink-0">{item.ticker}</span><span className="text-sm text-emerald-50/95 truncate">{item.name}</span></div>
+                                <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#064E3B]/65 text-emerald-200 border border-[#10B981]/35 shrink-0">{item.exchange || item.asset_type || 'CS'}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div onDoubleClick={() => setExpandedTile('standards')} title="Double-click to expand Three-Tier Whitepaper thresholds" className="card-teal-grad rounded-2xl p-5 h-full flex flex-col justify-between gap-4 tile-hover cursor-zoom-in">
+                      <div className="flex items-center justify-between border-b border-teal-800/50 pb-3">
+                        <span className="text-xs font-tabular uppercase tracking-[0.16em] text-[#F3DC8B] font-semibold">Three-Tier Standards</span>
+                        <span className="text-xs font-tabular px-2.5 py-0.5 rounded bg-[#064E3B]/65 text-emerald-200 border border-[#10B981]/40 font-semibold">{policyMode}</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2.5 text-center font-tabular items-stretch">
+                        <div className="rounded-xl bg-gradient-to-b from-[#0F2920] to-[#0A1310] border border-emerald-700/50 p-3 h-full flex flex-col items-center justify-center tile-hover">
+                          <UiIcon name="shield-check" className="w-5 h-5 text-emerald-400 mb-1.5" />
+                          <span className="text-xs font-sans font-semibold text-emerald-100/85 block">Purity</span>
+                          <strong className="text-base text-emerald-300 block mt-0.5">&lt;5%</strong>
+                        </div>
+                        <div className="rounded-xl bg-gradient-to-b from-[#0E2B2E] to-[#0A1415] border border-teal-700/50 p-3 h-full flex flex-col items-center justify-center tile-hover">
+                          <UiIcon name="scale" className="w-5 h-5 text-teal-300 mb-1.5" />
+                          <span className="text-xs font-sans font-semibold text-teal-100/85 block">Riba Cap</span>
+                          <strong className="text-base text-teal-200 block mt-0.5">&lt;30%</strong>
+                        </div>
+                        <div className="rounded-xl bg-gradient-to-b from-[#2A2210] to-[#11130D] border border-[#D4AF37]/45 p-3 h-full flex flex-col items-center justify-center tile-hover">
+                          <UiIcon name="globe" className="w-5 h-5 text-[#F3DC8B] mb-1.5" />
+                          <span className="text-xs font-sans font-semibold text-[#F3DC8B]/90 block">Ethics</span>
+                          <strong className="text-base text-[#F3DC8B] block mt-0.5">&lt;1% DoD</strong>
+                        </div>
+                      </div>
+                      <div className="space-y-2">
+                        <div className="text-xs font-tabular uppercase tracking-[0.14em] text-teal-200/75 font-semibold">Quick Benchmarks</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {['AAPL', 'COST', 'TSM', 'AMD', 'NVDA', 'JPM', 'LMT', 'SPY'].map((t) => (
+                            <button key={t} onClick={() => handleSelectTicker(t)} className="px-3 py-1.5 rounded-lg bg-[#09120F] hover:bg-[#064E3B]/65 border border-emerald-800/70 hover:border-[#D4AF37]/70 font-tabular text-xs font-bold text-emerald-50 hover:text-[#F3DC8B] transition-colors">{t}</button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section
+                  onMouseEnter={() => setApprovedHoverPaused(true)}
+                  onMouseLeave={() => setApprovedHoverPaused(false)}
+                  className="obsidian-card rounded-2xl p-6"
+                >
+                  <div className="flex flex-wrap justify-between items-center gap-3 pb-4 border-b border-emerald-900/50">
+                    <div className="flex items-center gap-3">
+                      <h3 className="font-luxury text-2xl font-bold text-[#F7F2E2] flex items-center gap-2.5"><UiIcon name="shield-check" className="w-5 h-5 text-[#10B981]" /><span>Approved Equities</span> <span className="font-tabular text-base text-[#D4AF37]">({approvedStocks.length})</span></h3>
+                      <span className="text-xs font-tabular uppercase tracking-wider px-3 py-1 rounded-full bg-gradient-to-r from-[#064E3B]/70 to-[#0F766E]/55 text-emerald-200 border border-[#10B981]/40 font-semibold">Hover to Pause</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 font-tabular text-xs">
+                      <button onClick={() => { if (approvedReelRef.current) approvedReelRef.current.scrollBy({ left: -approvedReelRef.current.clientWidth, behavior: 'smooth' }); }} className="px-2.5 py-1.5 rounded-lg bg-[#080B09] border border-emerald-800/70 hover:border-[#D4AF37]/70 text-emerald-100 hover:text-[#F3DC8B]" title="Previous stock">◀</button>
+                      <button onClick={() => setApprovedAutoScroll((v) => !v)} className="px-3 py-1.5 rounded-lg bg-[#080B09] border border-emerald-800/70 hover:border-[#D4AF37]/70 text-[#F3DC8B] font-bold" title={approvedAutoScroll ? 'Pause horizontal reel' : 'Resume horizontal reel'}>{approvedAutoScroll && !approvedHoverPaused ? '❚❚' : '▶'}</button>
+                      <button onClick={() => { if (approvedReelRef.current) approvedReelRef.current.scrollBy({ left: approvedReelRef.current.clientWidth, behavior: 'smooth' }); }} className="px-2.5 py-1.5 rounded-lg bg-[#080B09] border border-emerald-800/70 hover:border-[#D4AF37]/70 text-emerald-100 hover:text-[#F3DC8B]" title="Next stock">▶</button>
+                    </div>
+                  </div>
+                  {approvedLoading ? (
+                    <div className="py-10 text-center text-sm text-emerald-100/70">Auditing approved stocks with live market data...</div>
+                  ) : approvedStocks.length === 0 ? (
+                    <div className="py-8 text-center text-sm text-emerald-100/70">No compliant stocks loaded yet. Use ⌘K search above to screen any ticker.</div>
+                  ) : (
+                    <div ref={approvedReelRef} className="mt-5 overflow-x-hidden flex items-stretch gap-4 h-48 sm:h-52 py-1">
+                      {[...approvedStocks, ...approvedStocks].map((s, idx) => (
+                        <button
+                          key={`${s.ticker}-${idx}`}
+                          onClick={() => handleSelectTicker(s.ticker)}
+                          className="h-full w-[250px] sm:w-[275px] shrink-0 p-5 rounded-2xl text-left bg-gradient-to-b from-[#0E221A] via-[#0B1713] to-[#13140D] border border-emerald-700/55 hover:border-[#D4AF37]/75 tile-hover group flex flex-col justify-between"
+                        >
+                          <div className="w-full space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <TickerEmblem ticker={s.ticker} size={36} />
+                                <span className="font-tabular font-extrabold text-lg text-[#F3DC8B] group-hover:text-white truncate">{s.ticker}</span>
+                              </div>
+                              <span className="font-tabular text-xs font-extrabold px-2.5 py-1 rounded-full bg-[#064E3B]/80 text-emerald-200 border border-[#10B981]/45 shrink-0">{s.total_score}/100</span>
+                            </div>
+                            <div className="font-luxury text-base font-bold text-[#F7F2E2] truncate">{s.company_name}</div>
+                            <div className="inline-flex items-center gap-1.5 text-xs text-emerald-200/80 truncate max-w-full">
+                              <UiIcon name={sectorIconName(s.sector)} className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                              <span className="truncate">{s.sector || 'Public Equity'}</span>
+                            </div>
+                          </div>
+                          <div className="w-full flex items-baseline justify-between gap-2 pt-3 border-t border-emerald-900/70 font-tabular">
+                            <span className="text-xl font-extrabold text-white">{s.price != null ? `$${Number(s.price).toFixed(2)}` : 'Live'}</span>
+                            <span className={`text-xs font-bold px-2 py-0.5 rounded-md ${s.change_1d_pct >= 0 ? 'bg-emerald-950/85 text-emerald-300 border border-emerald-500/40' : 'bg-red-950/85 text-red-300 border border-red-500/40'}`}>
+                              {s.change_1d_pct != null ? `${s.change_1d_pct >= 0 ? '+' : ''}${Number(s.change_1d_pct).toFixed(2)}%` : '—'}
+                            </span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+            ) : (
+              <div className="space-y-5 anim-fade">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <button onClick={() => setActiveView('home')} className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#0F1612] border border-emerald-900/70 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"><UiIcon name="arrow-left" className="w-3.5 h-3.5 text-[#D4AF37]" /> Back to Overview</button>
+                  <div className="flex items-center gap-2 text-[11px] font-tabular">
+                    <span className="px-2.5 py-1 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-emerald-200/70">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
+                    <button onClick={() => handleSelectTicker(selectedTicker, true)} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className="w-3.5 h-3.5" /> Re-Audit</button>
+                  </div>
+                </div>
+
+                {/* 3-Column Institutional Terminal Layout (3 / 6 / 3 on xl+) */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+                  {/* COL 1: Compliance Verdict + Tathir Purification */}
+                  <div className="lg:col-span-4 xl:col-span-3 flex flex-col gap-5">
+                    <div className="verdict-rim tile-hover">
+                      <div className="verdict-inner p-6 space-y-5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-[10px] font-tabular uppercase tracking-[0.22em] text-[#D4AF37] flex items-center gap-1.5">
+                              <UiIcon name={activeEval.overallStatus === 'NON_COMPLIANT' ? 'shield-alert' : 'shield-check'} className={`w-3.5 h-3.5 ${activeEval.overallStatus === 'NON_COMPLIANT' ? 'text-red-400' : 'text-[#10B981]'}`} />
+                              <span>Compliance Verdict</span>
+                            </div>
+                            <h3 className="font-luxury text-2xl font-bold text-white leading-tight mt-0.5">{activeStock.ticker} <span className="text-emerald-200/50 text-base font-sans font-normal">({policyMode})</span></h3>
+                          </div>
+                          <span className={`px-3 py-1 rounded-full text-[10px] font-tabular font-bold tracking-wider uppercase shrink-0 ${statusBadgeClasses(activeEval.overallStatus)}`}>
+                            {activeEval.overallStatus === 'NON_COMPLIANT' ? '✕' : activeEval.overallStatus === 'DOUBTFUL_AUDIT_REQUIRED' ? '!' : '✓'} {activeEval.overallStatus.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <RadialComplianceGauge score={activeEval.totalScore} status={activeEval.overallStatus} />
+                        <div className="grid grid-cols-3 gap-2 text-center font-tabular">
+                          <div className="rounded-xl bg-[#080B09]/80 border border-emerald-900/60 p-2.5"><span className="text-[9px] font-sans uppercase tracking-widest text-emerald-200/55 block">Tier 1</span><strong className="text-sm text-white">{activeEval.t1Score ?? 'N/A'}</strong><span className="text-[10px] text-emerald-200/45">/35</span></div>
+                          <div className="rounded-xl bg-[#080B09]/80 border border-emerald-900/60 p-2.5"><span className="text-[9px] font-sans uppercase tracking-widest text-emerald-200/55 block">Tier 2</span><strong className="text-sm text-white">{activeEval.t2Score ?? 'N/A'}</strong><span className="text-[10px] text-emerald-200/45">/35</span></div>
+                          <div className="rounded-xl bg-[#080B09]/80 border border-[#D4AF37]/25 p-2.5"><span className="text-[9px] font-sans uppercase tracking-widest text-[#E9CE73]/75 block">Tier 3</span><strong className="text-sm text-[#F3DC8B]">{activeEval.t3Score?.toFixed(1) ?? '0.0'}</strong><span className="text-[10px] text-[#E9CE73]/50">/30</span></div>
+                        </div>
+                        {activeEval.hardGateTriggered && (
+                          <div className="anim-fade p-3.5 rounded-xl bg-red-950/60 border border-red-500/40 text-xs text-red-200 flex items-start gap-2.5"><UiIcon name="alert-triangle" className="w-4 h-4 text-red-400 mt-0.5" /><div><strong className="text-red-300">Hard-Gate Exclusion:</strong> {activeEval.hardGateReasons[0]}</div></div>
+                        )}
+                        {!activeEval.hardGateTriggered && activeEval.borderlineTriggered && (
+                          <div className="anim-fade p-3.5 rounded-xl bg-amber-950/60 border border-amber-500/45 text-xs text-amber-200 flex items-start gap-2.5"><UiIcon name="alert-triangle" className="w-4 h-4 text-amber-400 mt-0.5" /><div><strong className="text-amber-300">Borderline Review:</strong> {activeEval.hardGateReasons[0]}</div></div>
+                        )}
+                        <div className="rounded-xl bg-[#080B09]/85 border border-emerald-900/65 overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => setProhibitedOpen((o) => !o)}
+                            className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[#0F1612] transition-colors"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <UiIcon name={(activeStock.prohibitedServices?.length || 0) > 0 ? 'shield-alert' : 'shield-check'} className={`w-4 h-4 ${(activeStock.prohibitedServices?.length || 0) > 0 ? 'text-red-400' : 'text-[#10B981]'}`} />
+                              <span className="text-xs font-semibold text-emerald-50 truncate">Prohibited Services &amp; Exposure</span>
+                              <span className={`font-tabular text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${(activeStock.prohibitedServices?.length || 0) > 0 ? 'bg-red-950/80 text-red-300 border border-red-500/40' : 'bg-[#064E3B]/70 text-emerald-300 border border-[#10B981]/35'}`}>
+                                {activeStock.prohibitedServices?.length || 0}
+                              </span>
+                            </div>
+                            <span className="text-[11px] font-tabular text-[#D4AF37] shrink-0">{prohibitedOpen ? '▲' : '▼'}</span>
+                          </button>
+                          {prohibitedOpen && (
+                            <div className="anim-fade px-3.5 pb-3.5 pt-2.5 border-t border-emerald-950/90 space-y-2 max-h-64 overflow-y-auto">
+                              {(activeStock.prohibitedServices?.length || 0) === 0 ? (
+                                <div className="text-[11px] text-emerald-300/85 bg-[#064E3B]/25 border border-[#10B981]/30 rounded-lg px-3 py-2 flex items-center gap-2">
+                                  <UiIcon name="shield-check" className="w-3.5 h-3.5 text-[#10B981]" />
+                                  <span>No prohibited business segments, weapons, PAC, or non-permissible service exposures detected.</span>
+                                </div>
+                              ) : (
+                                activeStock.prohibitedServices.map((svc, idx) => {
+                                  const sevBadge =
+                                    svc.severity === 'HARD_FAIL'
+                                      ? 'bg-red-950/80 text-red-300 border-red-500/40'
+                                      : svc.severity === 'STRICT_FAIL'
+                                        ? 'bg-amber-950/80 text-amber-300 border-amber-500/45'
+                                        : svc.severity === 'BORDERLINE'
+                                          ? 'bg-amber-950/70 text-amber-200 border-amber-400/40'
+                                          : 'bg-[#D4AF37]/15 text-[#F3DC8B] border-[#D4AF37]/40';
+                                  const iconTone =
+                                    svc.severity === 'HARD_FAIL'
+                                      ? 'text-red-400'
+                                      : svc.severity === 'STRICT_FAIL' || svc.severity === 'BORDERLINE'
+                                        ? 'text-amber-300'
+                                        : 'text-[#D4AF37]';
+                                  return (
+                                    <div key={idx} className="p-2.5 rounded-lg bg-[#0D1410] border border-emerald-950/90 space-y-1 text-[11px]">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-semibold text-white flex items-center gap-1.5 min-w-0"><UiIcon name={prohibitedIconName(svc.category)} className={`w-3.5 h-3.5 ${iconTone}`} /><span className="truncate">{svc.category}</span></span>
+                                        <span className={`font-tabular text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${sevBadge}`}>{svc.tier} • {svc.severity.replace(/_/g, ' ')}</span>
+                                      </div>
+                                      <p className="text-emerald-100/70 leading-snug">{svc.detail}</p>
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <section onDoubleClick={() => setExpandedTile('tathir')} title="Double-click to expand Tathir breakdown" className="card-amber-grad tile-hover flex-1 rounded-2xl p-5 flex flex-col justify-between space-y-4 cursor-zoom-in">
+                        <div className="space-y-3.5">
+                          <div className="flex items-center justify-between pb-3 border-b border-amber-500/25">
+                            <div className="flex items-center gap-2.5">
+                              <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/35"><UiIcon name="coins" className="w-5 h-5 text-[#F3DC8B]" /></div>
+                              <h3 className="font-luxury text-xl font-bold text-[#F7F2E2]">Tathir Purification</h3>
+                            </div>
+                            <span className="font-tabular text-sm font-bold px-2.5 py-1 rounded-lg bg-[#080B09] border border-[#D4AF37]/45 text-[#F3DC8B]">{impureRatio.toFixed(2)}%</span>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-amber-100/80 mb-1.5">Dividends (USD)</label>
+                            <div className="relative">
+                              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-tabular text-[#F3DC8B] text-base">$</span>
+                              <input type="number" min="0" step="any" value={dividendInput} onChange={(e) => setDividendInput(e.target.value)} className="w-full pl-8 pr-3.5 py-2.5 rounded-xl bg-[#080B09] border border-amber-500/35 focus:border-[#F3DC8B] font-tabular text-base font-semibold text-white focus:outline-none" aria-label="Dividend amount in USD" />
+                            </div>
+                            <div className="flex gap-1.5 mt-2">
+                              {['500', '1000', '5000'].map((amt) => (
+                                <button key={amt} onClick={() => setDividendInput(amt)} className={`flex-1 py-1.5 rounded-lg font-tabular text-xs font-semibold border transition-colors ${dividendInput === amt ? 'bg-amber-500/25 border-[#F3DC8B]/70 text-[#F7E7A9]' : 'bg-[#080B09]/75 border-emerald-900/60 text-emerald-100/75 hover:text-white'}`}>${Number(amt).toLocaleString()}</button>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2.5 font-tabular pt-1">
+                            <div className="p-3.5 rounded-xl bg-[#080B09]/90 border border-[#D4AF37]/40"><span className="text-xs font-sans font-medium text-[#F3DC8B]/90 block">Charity Due</span><strong className="text-xl text-[#F7E7A9] mt-0.5 block">${tathirAmt}</strong></div>
+                            <div className="p-3.5 rounded-xl bg-[#080B09]/90 border border-emerald-700/50"><span className="text-xs font-sans font-medium text-emerald-200/80 block">Net Kept</span><strong className="text-xl text-emerald-300 mt-0.5 block">${netPurifiedDiv.toFixed(2)}</strong></div>
+                          </div>
+                        </div>
+                        <button onClick={() => { setPfTicker(activeStock.ticker); if (activeStock.price) setPfAvgCost(activeStock.price.toFixed(2)); setPfDividends(String(divNum)); setPortfolioOpen(true); }} className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#0F766E] hover:from-[#047857] hover:to-[#0D9488] border border-emerald-400/40 text-sm font-semibold text-white transition-all">+ Save to Portfolio</button>
+                      </section>
+                  </div>
+
+                  {/* COL 2: Live TradingView OHLCV Chart + Stage C Analyst Brief */}
+                  <div className="lg:col-span-8 xl:col-span-6 flex flex-col gap-5">
+                    <section onDoubleClick={() => setExpandedTile('chart')} title="Double-click to expand full market telemetry" className="card-teal-grad tile-hover rounded-2xl p-6 space-y-5 cursor-zoom-in">
+                      <div className="flex flex-wrap justify-between items-start gap-4">
+                        <div className="flex items-start gap-3.5 min-w-0">
+                          <TickerEmblem ticker={activeStock.ticker} size={48} />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-tabular px-2.5 py-0.5 rounded-md bg-gradient-to-r from-[#064E3B] to-[#0F766E] border border-teal-400/45 text-white text-sm font-bold">{activeStock.ticker}</span>
+                              <span className="text-xs font-tabular text-teal-200/80">{activeStock.exchange}</span>
+                              {activeStock.assetType === 'ETF' && <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/45">ETF</span>}
+                            </div>
+                            <h2 className="font-luxury text-3xl font-bold text-[#F7F2E2] mt-1.5 leading-tight">{activeStock.name}</h2>
+                            <p className="text-sm text-teal-100/80 mt-1 flex items-center gap-1.5"><UiIcon name={sectorIconName(activeStock.sector, activeStock.assetType)} className="w-4 h-4 text-[#F3DC8B]" /><span>{activeStock.sector}</span></p>
+                          </div>
+                        </div>
+                        <div className="text-right font-tabular">
+                          <div className="text-3xl sm:text-4xl font-bold text-[#F7F2E2] tracking-tight">${(activeStock.price || 0).toFixed(2)}</div>
+                          <div className={`text-sm font-semibold mt-0.5 ${activeStock.change >= 0 ? 'text-emerald-300' : 'text-red-400'}`}>{activeStock.change >= 0 ? '+' : ''}{(activeStock.change || 0).toFixed(2)} ({activeStock.change >= 0 ? '+' : ''}{(activeStock.changePct || 0).toFixed(2)}%)</div>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-teal-800/50">
+                        <div className="flex flex-wrap gap-1.5">
+                          {['1D', '5D', '1M', '6M', 'YTD', '1Y', '5Y'].map((tf) => (
+                            <button key={tf} onClick={() => handleTimeframeChange(tf)} className={`px-3 py-1.5 rounded-lg font-tabular text-xs font-bold transition-all ${timeframe === tf ? 'bg-gradient-to-r from-[#F3DC8B] to-[#D4AF37] text-[#080B09]' : 'bg-[#080B09]/75 text-teal-100/75 hover:text-white border border-teal-900/60'}`}>{tf}</button>
+                          ))}
+                        </div>
+                      </div>
+                      <TradingViewOHLCVChart bars={chartBars.length ? chartBars : (activeStock.historicalBars || [])} timeframe={timeframe} ticker={activeStock.ticker} />
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-teal-800/50 font-tabular items-stretch">
+                        <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5 tile-hover"><span className="text-xs font-sans text-teal-200/75 block">Prev / Open</span><strong className="text-sm text-white mt-1 block">{activeStock.previousClose ? `$${activeStock.previousClose.toFixed(2)}` : 'N/A'} / {activeStock.open ? `$${activeStock.open.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5 tile-hover"><span className="text-xs font-sans text-teal-200/75 block">Day Range</span><strong className="text-sm text-white mt-1 block">{activeStock.dayLow && activeStock.dayHigh ? `$${activeStock.dayLow.toFixed(2)}–$${activeStock.dayHigh.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5 tile-hover"><span className="text-xs font-sans text-teal-200/75 block">52W Range</span><strong className="text-sm text-white mt-1 block">{activeStock.w52Low && activeStock.w52High ? `$${activeStock.w52Low.toFixed(2)}–$${activeStock.w52High.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div className="bg-[#081210]/90 border border-[#D4AF37]/35 rounded-xl p-3.5 tile-hover"><span className="text-xs font-sans text-[#F3DC8B]/85 block">36M Avg Cap</span><strong className="text-sm text-[#F7E7A9] mt-1 block">{fmtUsd(activeStock.marketCap36m)}</strong></div>
+                        <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5 tile-hover"><span className="text-xs font-sans text-teal-200/75 block">Revenue</span><strong className="text-sm text-white mt-1 block">{fmtUsd(activeStock.tier1.totalRevenueUsd)}</strong></div>
+                        <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5 tile-hover"><span className="text-xs font-sans text-teal-200/75 block">Total Debt</span><strong className="text-sm text-white mt-1 block">{fmtUsd(activeStock.tier2.totalDebtUsd)}</strong></div>
+                      </div>
+                    </section>
+
+                    <section onDoubleClick={() => setExpandedTile('brief')} title="Double-click to expand full Analyst Brief & citations" className="card-sapphire-grad tile-hover flex-1 rounded-2xl p-5 flex flex-col justify-between space-y-4 cursor-zoom-in">
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between gap-2 pb-3 border-b border-blue-400/20">
+                            <div className="flex items-center gap-2.5">
+                              <div className="p-2 rounded-xl bg-blue-500/15 border border-blue-400/35"><UiIcon name="sparkles" className="w-5 h-5 text-blue-300" /></div>
+                              <h3 className="font-luxury text-xl font-bold text-[#F7F2E2]">Analyst Brief</h3>
+                            </div>
+                            <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/15 text-[#F3DC8B] border border-[#D4AF37]/40">{currentReview.provider}</span>
+                          </div>
+                          <p className="text-sm text-slate-100/90 leading-relaxed bg-[#080C12]/75 p-4 rounded-xl border border-blue-900/45">{currentReview.summaryText}</p>
+                        </div>
+                        <div className="flex items-center justify-between pt-2.5 border-t border-blue-400/20 text-xs">
+                          <span className="text-blue-200/70">Double-click for tier verdicts</span>
+                          <a href={activeStock.filingUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 font-tabular text-sm font-semibold text-[#F3DC8B] hover:text-white hover:underline"><span>SEC EDGAR</span><UiIcon name="external-link" className="w-4 h-4" /></a>
+                        </div>
+                      </section>
+                  </div>
+
+                  {/* COL 3: Compliance Ledger + Entity / ETF Look-Through + Hover-Expanding Live News Reel */}
+                  <div className="lg:col-span-12 xl:col-span-3 flex flex-col gap-5">
+                    <section onDoubleClick={() => setExpandedTile('ledger')} title="Double-click to expand all Three-Tier XBRL details" className="obsidian-card tile-hover rounded-2xl p-5 space-y-4 cursor-zoom-in">
+                      <div className="flex items-center justify-between pb-3 border-b border-emerald-800/55">
+                        <h3 className="font-luxury text-xl font-bold text-[#F7F2E2]">Compliance Ledger</h3>
+                        <span className="text-xs font-tabular font-semibold text-[#F3DC8B] uppercase tracking-wider">AAOIFI 21</span>
+                      </div>
+
+                      <div className="rounded-xl bg-[#0A100D] border border-emerald-900/60 hover:border-[#D4AF37]/40 transition-colors overflow-hidden">
+                        <button onClick={() => setExpandedTier(expandedTier === 1 ? null : 1)} className="w-full p-3.5 text-left space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="shield-check" className="w-4 h-4 text-[#10B981]" />Tier 1 — Core Business &amp; Purity</span>
+                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeStock.tier1.status === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : activeStock.tier1.status === 'DOUBTFUL' ? 'bg-amber-950/70 text-amber-300' : 'bg-red-950/70 text-red-300'}`}>{activeStock.tier1.status}</span>
+                          </div>
+                          <ThresholdBar label="Impure &amp; Interest Revenue" valuePct={activeStock.tier1.impureRevenueRatioPct} thresholdPct={5.0} maxScalePct={10.0} breached={activeStock.tier1.prohibitedSectorFlag} />
+                        </button>
+                        {expandedTier === 1 && (
+                          <div className="anim-fade px-3.5 pb-3.5 pt-2 border-t border-emerald-950/90 text-[11px] text-emerald-100/75 space-y-1 bg-[#080B09]/60">
+                            <div><strong className="text-[#E9CE73]">Citation:</strong> {activeStock.tier1.xbrlCitation}</div>
+                            <div className="font-tabular">Impure: <strong className="text-white">{fmtUsd(activeStock.tier1.interestIncomeUsd)}</strong> ÷ Revenue <strong className="text-white">{fmtUsd(activeStock.tier1.totalRevenueUsd)}</strong> = <strong className="text-emerald-300">{activeStock.tier1.impureRevenueRatioPct !== null ? activeStock.tier1.impureRevenueRatioPct.toFixed(2) + '%' : 'N/A'}</strong></div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="rounded-xl bg-[#0A100D] border border-emerald-900/60 hover:border-[#D4AF37]/40 transition-colors overflow-hidden">
+                        <button onClick={() => setExpandedTier(expandedTier === 2 ? null : 2)} className="w-full p-3.5 text-left space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="scale" className="w-4 h-4 text-[#10B981]" />Tier 2 — Balance Sheet Riba &amp; Cash</span>
+                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeStock.tier2.status === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : activeStock.tier2.status === 'DOUBTFUL' ? 'bg-amber-950/70 text-amber-300' : 'bg-red-950/70 text-red-300'}`}>{activeStock.tier2.status}</span>
+                          </div>
+                          <ThresholdBar label="Interest-Bearing Debt / 36M Cap" valuePct={activeStock.tier2.debtRatio36mPct} thresholdPct={30.0} maxScalePct={50.0} />
+                          <ThresholdBar label="Cash &amp; Marketable / 36M Cap" valuePct={activeStock.tier2.cashRatio36mPct} thresholdPct={30.0} maxScalePct={50.0} />
+                        </button>
+                        {expandedTier === 2 && (
+                          <div className="anim-fade px-3.5 pb-3.5 pt-2 border-t border-emerald-950/90 text-[11px] text-emerald-100/75 space-y-1 bg-[#080B09]/60 font-tabular">
+                            <div>Debt (excl. ASC 842): <strong className="text-white">{fmtUsd(activeStock.tier2.totalDebtUsd)}</strong> ÷ 36M Cap <strong className="text-white">{fmtUsd(activeStock.marketCap36m)}</strong></div>
+                            <div>Cash &amp; ST Inv: <strong className="text-white">{fmtUsd(activeStock.tier2.cashAndMarketableUsd)}</strong> ÷ 36M Cap <strong className="text-white">{fmtUsd(activeStock.marketCap36m)}</strong></div>
+                            {activeStock.tier2.pitVolatilityWarning && <div className="text-amber-300 font-sans pt-1">⚠ Spot ratio exceeds 30% despite passing 36M average.</div>}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="rounded-xl bg-[#0A100D] border border-[#D4AF37]/25 hover:border-[#D4AF37]/55 transition-colors overflow-hidden">
+                        <button onClick={() => setExpandedTier(expandedTier === 3 ? null : 3)} className="w-full p-3.5 text-left space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="globe" className="w-4 h-4 text-[#D4AF37]" />Tier 3 — Defense, PAC &amp; Geopolitics</span>
+                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${(policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus) === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : 'bg-red-950/70 text-red-300'}`}>{policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus}</span>
+                          </div>
+                          <ThresholdBar label="Dual-Use DoD Obligations" valuePct={activeStock.tier3.dodRatioPct} thresholdPct={1.0} maxScalePct={2.0} breached={Boolean((activeStock.tier3.geopoliticalFlag && (policyMode === 'STRICT' || (activeStock.tier3.geopoliticalFlag.mode || 'ALL') !== 'STRICT')) || activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0)} />
+                          <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px] font-tabular">
+                            <span className={`px-2 py-0.5 rounded border ${activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'bg-red-950/60 border-red-500/40 text-red-300' : 'bg-[#080B09] border-emerald-900/60 text-emerald-300/80'}`}>SIPRI/Kinetic: {activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'FLAG' : 'CLEAR'}</span>
+                            <span className={`px-2 py-0.5 rounded border ${activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'bg-red-950/60 border-red-500/40 text-red-300' : 'bg-[#080B09] border-emerald-900/60 text-emerald-300/80'}`}>PAC/LDA: {activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'FLAG' : 'CLEAR'}</span>
+                            <span className={`px-2 py-0.5 rounded border ${activeStock.tier3.geopoliticalFlag || currentReview.aiGeopoliticalFlag ? 'bg-red-950/60 border-red-500/40 text-red-300' : 'bg-[#080B09] border-emerald-900/60 text-emerald-300/80'}`}>Geo: {activeStock.tier3.geopoliticalFlag || currentReview.aiGeopoliticalFlag ? 'FLAG' : 'CLEAR'}</span>
+                          </div>
+                        </button>
+                        {expandedTier === 3 && (
+                          <div className="anim-fade px-3.5 pb-3.5 pt-2 border-t border-emerald-950/90 text-[11px] text-emerald-100/75 space-y-1 bg-[#080B09]/60">
+                            <div><strong className="text-[#E9CE73]">Kinetic Weapons (SIPRI / PSC 10–14):</strong> {activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'FLAGGED (0% Cap)' : 'Clear'}</div>
+                            <div><strong className="text-[#E9CE73]">DoD Dual-Use Cloud/IT:</strong> {activeStock.tier3.dodRatioPct.toFixed(2)}% ({fmtUsd(activeStock.tier3.dodAwardsUsd)}, Cap &lt;1.00%)</div>
+                            <div><strong className="text-[#E9CE73]">PAC / Lobbying (4-Yr):</strong> {activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'FLAGGED' : (activeStock.tier3.pacApiChecked || activeStock.tier3.ldaApiChecked ? 'Verified Clear' : 'Registry & DoD Clear')}</div>
+                            <div><strong className="text-[#E9CE73]">Geopolitical / AI Screen:</strong> {activeStock.tier3.geopoliticalFlag ? activeStock.tier3.geopoliticalFlag.summary : (currentReview.aiGeopoliticalFlag || 'Clear')}</div>
+                          </div>
+                        )}
+                      </div>
+                    </section>
+
+                    <section onDoubleClick={() => setExpandedTile('entities')} title="Double-click to expand full entity list" className="card-sapphire-grad tile-hover rounded-2xl p-5 space-y-3 cursor-zoom-in">
+                      <div className="flex items-center justify-between pb-2.5 border-b border-blue-400/20">
+                        <h4 className="font-luxury text-lg font-bold text-[#F7F2E2] flex items-center gap-2"><UiIcon name={activeStock.etfHoldings ? 'layers' : 'building'} className="w-4 h-4 text-blue-300" /><span>{activeStock.etfHoldings ? 'ETF Constituents' : 'Entities &amp; Subsidiaries'}</span></h4>
+                        <span className="text-xs font-tabular font-semibold px-2.5 py-0.5 rounded bg-[#080C12] border border-blue-400/35 text-blue-200">{activeStock.etfHoldings ? `Top ${activeStock.etfHoldings.length}` : activeStock.assetType}</span>
+                      </div>
+                      <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+                        {activeStock.tier3.subsidiaries.map((sub, idx) => (
+                          <div key={idx} className="p-3 rounded-xl bg-[#080C12]/85 border border-blue-900/45 flex items-center justify-between gap-2">
+                            <div className="min-w-0 font-medium text-sm text-slate-100 truncate">{sub.name}</div>
+                            <span className={`font-tabular text-xs font-semibold px-2.5 py-0.5 rounded-full shrink-0 ${sub.status === 'FLAGGED' ? 'bg-red-950/75 text-red-300 border border-red-500/45' : sub.status === 'LOOK_THROUGH' ? 'bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40' : 'bg-[#064E3B]/65 text-emerald-200 border border-[#10B981]/35'}`}>{sub.jurisdiction}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+
+                    <section
+                      onMouseEnter={() => setNewsHoverPaused(true)}
+                      onMouseLeave={() => setNewsHoverPaused(false)}
+                      onDoubleClick={() => setExpandedTile('news')}
+                      title="Hover to expand & pause • Double-click for full wire"
+                      className="card-crimson-grad news-reel-card flex-1 rounded-2xl p-5 flex flex-col justify-between gap-3 cursor-zoom-in"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-red-400/25">
+                          <div className="flex items-center gap-2">
+                            <span className="live-blinker" aria-hidden="true"></span>
+                            <span className="font-tabular text-xs font-bold uppercase tracking-wider text-red-300">LIVE</span>
+                            <h4 className="font-luxury text-lg font-bold text-[#F7F2E2]">News Wire</h4>
+                          </div>
+                          <div className="flex items-center gap-1 bg-[#080B09]/90 p-0.5 rounded-lg border border-red-900/60 text-xs font-tabular shrink-0">
+                            {[['all', 'All'], ['rss', 'News'], ['sec', 'SEC']].map(([k, lbl]) => (
+                              <button key={k} onClick={() => setNewsFilter(k)} className={`px-2 py-0.5 rounded-md transition-colors ${newsFilter === k ? 'bg-[#D4AF37]/25 text-[#F3DC8B] font-bold' : 'text-emerald-100/70 hover:text-white'}`}>{lbl}</button>
+                            ))}
+                            <button onClick={() => setNewsAutoScroll((v) => !v)} className={`px-2 py-0.5 rounded-md border-l border-emerald-900/60 transition-colors ${newsAutoScroll ? 'text-red-300 font-semibold' : 'text-emerald-200/60'}`} title={newsAutoScroll ? 'Pause auto-scroll' : 'Resume auto-scroll'}>{newsAutoScroll ? '❚❚' : '▶'}</button>
+                          </div>
+                        </div>
+
+                        <div ref={newsReelRef} className="space-y-2.5 max-h-72 overflow-y-auto pr-1 scroll-smooth">
+                          {newsLoading ? (
+                            <div className="py-6 text-center text-sm text-emerald-100/75">Loading live headlines for {activeStock.ticker}...</div>
+                          ) : (() => {
+                            const filtered = newsFilter === 'all' ? newsItems : newsItems.filter((n) => n.kind === newsFilter);
+                            if (!filtered.length) {
+                              return <div className="py-6 text-center text-sm text-emerald-100/75">No recent {newsFilter === 'sec' ? 'SEC filings' : 'headlines'} found.</div>;
+                            }
+                            return filtered.map((item, idx) => (
+                              <a key={idx} href={item.url} target="_blank" rel="noopener noreferrer" className="news-item block p-3 rounded-xl bg-[#090D0B]/90 border border-emerald-900/60 group">
+                                <div className="flex items-center justify-between gap-2 mb-1.5">
+                                  <span className={`font-tabular text-[11px] uppercase tracking-wider px-2 py-0.5 rounded font-bold ${item.kind === 'sec' ? 'bg-[#064E3B]/75 text-emerald-200 border border-[#10B981]/40' : 'bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40'}`}>{item.kind === 'sec' ? (item.badge || 'SEC') : item.source}</span>
+                                  <span className="font-tabular text-xs text-emerald-100/70 flex items-center gap-1 shrink-0">
+                                    <span>{item.published_label}</span>
+                                    <UiIcon name="arrow-up-right" className="w-3.5 h-3.5 text-[#F3DC8B] opacity-80 group-hover:opacity-100" />
+                                  </span>
+                                </div>
+                                <div className="news-reel-headline text-sm font-medium text-[#F7F2E2] group-hover:text-[#F3DC8B] leading-snug transition-colors">{item.title}</div>
+                              </a>
+                            ));
+                          })()}
+                        </div>
+                      </div>
+                      <div className="pt-2 border-t border-red-400/20 text-[11px] text-emerald-100/65 leading-snug">
+                        Public RSS metadata &amp; SEC EDGAR (public domain) • Articles belong to publishers.
+                      </div>
+                    </section>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {expandedTile && (
+              <div onClick={() => setExpandedTile(null)} className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 sm:p-6 anim-fade">
+                <div onClick={(e) => e.stopPropagation()} onDoubleClick={() => setExpandedTile(null)} className="obsidian-card-gold rounded-3xl max-w-3xl w-full max-h-[85vh] overflow-y-auto p-6 sm:p-8 space-y-5 shadow-2xl">
+                  <div className="flex items-center justify-between border-b border-[#D4AF37]/30 pb-4">
+                    <h3 className="font-luxury text-2xl font-bold text-[#F7F2E2]">
+                      {expandedTile === 'standards' && 'Three-Tier Screening Methodology'}
+                      {expandedTile === 'tathir' && `${activeStock.ticker} — Tathir Dividend Purification`}
+                      {expandedTile === 'chart' && `${activeStock.ticker} — Full Market & Financial Telemetry`}
+                      {expandedTile === 'brief' && `${activeStock.ticker} — Stage C Analyst Brief & Verdicts`}
+                      {expandedTile === 'ledger' && `${activeStock.ticker} — Full Compliance XBRL Ledger`}
+                      {expandedTile === 'entities' && `${activeStock.ticker} — ${activeStock.etfHoldings ? 'ETF Look-Through Constituents' : 'Entities & Subsidiaries'}`}
+                      {expandedTile === 'news' && `${activeStock.ticker} — Full Company News & SEC Filings Wire`}
+                    </h3>
+                    <button onClick={() => setExpandedTile(null)} className="px-3 py-1.5 rounded-xl bg-[#080B09] border border-[#D4AF37]/40 text-[#F3DC8B] text-sm font-bold hover:bg-[#D4AF37]/15">✕ Close</button>
+                  </div>
+
+                  {expandedTile === 'standards' && (
+                    <div className="space-y-4 text-sm text-emerald-50/90 leading-relaxed">
+                      <div className="p-4 rounded-xl bg-[#0A130F] border border-emerald-700/50"><strong className="text-emerald-300 block mb-1">Tier 1 — Core Business &amp; Revenue Purity (&lt;5% Cap)</strong>Screens out prohibited primary sectors (riba banking, alcohol, tobacco, pork, gambling, adult media, kinetic weapons) and caps total impure + interest revenue at strictly under 5.00% of total revenue.</div>
+                      <div className="p-4 rounded-xl bg-[#0A1415] border border-teal-700/50"><strong className="text-teal-300 block mb-1">Tier 2 — Balance Sheet Riba &amp; Cash (&lt;30% Cap)</strong>Measures total interest-bearing debt (excluding ASC 842 operating leases) and cash/interest-bearing marketable securities against trailing 36-month average market capitalization (AAOIFI Standard 21).</div>
+                      <div className="p-4 rounded-xl bg-[#16140C] border border-[#D4AF37]/45"><strong className="text-[#F3DC8B] block mb-1">Tier 3 — Defense, PAC &amp; Geopolitical Ethics</strong>Zero tolerance (0% cap) for kinetic weapons (SIPRI / PSC 10–14) and prohibited PAC/lobbying ties; dual-use DoD IT/cloud obligations capped at &lt;1.00% of revenue.</div>
+                    </div>
+                  )}
+
+                  {expandedTile === 'tathir' && (
+                    <div className="space-y-4 text-sm text-emerald-50/90 leading-relaxed">
+                      <p>Tathir cleansing removes the proportional share of non-permissible income ({impureRatio.toFixed(2)}%) from cash dividends received on {activeStock.name} ({activeStock.ticker}).</p>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 font-tabular">
+                        <div className="p-4 rounded-xl bg-[#080B09] border border-emerald-800/60"><span className="text-xs text-emerald-200/75 block">Dividends Entered</span><strong className="text-xl text-white mt-1 block">${divNum.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></div>
+                        <div className="p-4 rounded-xl bg-[#080B09] border border-[#D4AF37]/45"><span className="text-xs text-[#F3DC8B] block">Charity Purification ({impureRatio.toFixed(2)}%)</span><strong className="text-xl text-[#F7E7A9] mt-1 block">${tathirAmt}</strong></div>
+                        <div className="p-4 rounded-xl bg-[#080B09] border border-emerald-600/50"><span className="text-xs text-emerald-300 block">Net Purified Dividends</span><strong className="text-xl text-emerald-300 mt-1 block">${netPurifiedDiv.toFixed(2)}</strong></div>
+                      </div>
+                    </div>
+                  )}
+
+                  {expandedTile === 'chart' && (
+                    <div className="space-y-4 text-sm text-emerald-50/90">
+                      <div className="font-tabular text-xs text-teal-200/80">{activeStock.exchange} • CIK {activeStock.cik} • {activeStock.sector} — {activeStock.industry}</div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 font-tabular">
+                        <div className="p-4 rounded-xl bg-[#081210] border border-teal-800/60"><span className="text-xs text-teal-200/75 block">Prev Close / Open</span><strong className="text-base text-white mt-1 block">{activeStock.previousClose ? `$${activeStock.previousClose.toFixed(2)}` : 'N/A'} / {activeStock.open ? `$${activeStock.open.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div className="p-4 rounded-xl bg-[#081210] border border-teal-800/60"><span className="text-xs text-teal-200/75 block">Day Range</span><strong className="text-base text-white mt-1 block">{activeStock.dayLow && activeStock.dayHigh ? `$${activeStock.dayLow.toFixed(2)}–$${activeStock.dayHigh.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div className="p-4 rounded-xl bg-[#081210] border border-teal-800/60"><span className="text-xs text-teal-200/75 block">52-Week Range</span><strong className="text-base text-white mt-1 block">{activeStock.w52Low && activeStock.w52High ? `$${activeStock.w52Low.toFixed(2)}–$${activeStock.w52High.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div className="p-4 rounded-xl bg-[#081210] border border-[#D4AF37]/40"><span className="text-xs text-[#F3DC8B] block">36M Avg Market Cap</span><strong className="text-base text-[#F7E7A9] mt-1 block">{fmtUsd(activeStock.marketCap36m)}</strong></div>
+                        <div className="p-4 rounded-xl bg-[#081210] border border-teal-800/60"><span className="text-xs text-teal-200/75 block">Total Revenue</span><strong className="text-base text-white mt-1 block">{fmtUsd(activeStock.tier1.totalRevenueUsd)}</strong></div>
+                        <div className="p-4 rounded-xl bg-[#081210] border border-teal-800/60"><span className="text-xs text-teal-200/75 block">Interest-Bearing Debt</span><strong className="text-base text-white mt-1 block">{fmtUsd(activeStock.tier2.totalDebtUsd)}</strong></div>
+                      </div>
+                    </div>
+                  )}
+
+                  {expandedTile === 'brief' && (
+                    <div className="space-y-4 text-sm text-slate-100/95 leading-relaxed">
+                      <div className="flex items-center gap-2 font-tabular text-xs">
+                        <span className="px-2.5 py-1 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40">Provider: {currentReview.provider}</span>
+                        {currentReview.cached && <span className="px-2.5 py-1 rounded-full bg-[#064E3B]/70 text-emerald-200 border border-[#10B981]/35">30-Day Cache</span>}
+                      </div>
+                      <p className="bg-[#080C12]/80 p-4 rounded-xl border border-blue-900/50">{currentReview.summaryText}</p>
+                      <div className="space-y-2 font-tabular text-xs">
+                        {currentReview.tier1Verdict && <div className="p-3 rounded-xl bg-[#0A100D] border border-emerald-900/60"><strong className="text-emerald-300 mr-2">Tier 1:</strong>{currentReview.tier1Verdict}</div>}
+                        {currentReview.tier2Verdict && <div className="p-3 rounded-xl bg-[#0A100D] border border-teal-900/60"><strong className="text-teal-300 mr-2">Tier 2:</strong>{currentReview.tier2Verdict}</div>}
+                        {currentReview.tier3Verdict && <div className="p-3 rounded-xl bg-[#0A100D] border border-[#D4AF37]/40"><strong className="text-[#F3DC8B] mr-2">Tier 3:</strong>{currentReview.tier3Verdict}</div>}
+                      </div>
+                      <a href={activeStock.filingUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-2 font-tabular text-sm font-semibold text-[#F3DC8B] hover:underline">Open Primary SEC EDGAR XBRL Filings <UiIcon name="external-link" className="w-4 h-4" /></a>
+                    </div>
+                  )}
+
+                  {expandedTile === 'ledger' && (
+                    <div className="space-y-4 text-sm text-emerald-50/90">
+                      <div className="p-4 rounded-xl bg-[#0A120E] border border-emerald-800/60 space-y-1.5">
+                        <div className="font-bold text-emerald-300">Tier 1 — Core Business &amp; Revenue Purity ({activeStock.tier1.status})</div>
+                        <div><strong className="text-[#F3DC8B]">XBRL Citation:</strong> {activeStock.tier1.xbrlCitation}</div>
+                        <div className="font-tabular">Impure Income: {fmtUsd(activeStock.tier1.interestIncomeUsd)} ÷ Revenue: {fmtUsd(activeStock.tier1.totalRevenueUsd)} = {activeStock.tier1.impureRevenueRatioPct !== null ? activeStock.tier1.impureRevenueRatioPct.toFixed(2) + '%' : 'N/A'}</div>
+                      </div>
+                      <div className="p-4 rounded-xl bg-[#0A1415] border border-teal-800/60 space-y-1.5 font-tabular">
+                        <div className="font-sans font-bold text-teal-300">Tier 2 — Balance Sheet Riba &amp; Cash ({activeStock.tier2.status})</div>
+                        <div>Debt (excl. ASC 842): {fmtUsd(activeStock.tier2.totalDebtUsd)} ÷ 36M Cap {fmtUsd(activeStock.marketCap36m)} ({activeStock.tier2.debtRatio36mPct?.toFixed(2) ?? 'N/A'}%)</div>
+                        <div>Cash &amp; Marketable: {fmtUsd(activeStock.tier2.cashAndMarketableUsd)} ÷ 36M Cap {fmtUsd(activeStock.marketCap36m)} ({activeStock.tier2.cashRatio36mPct?.toFixed(2) ?? 'N/A'}%)</div>
+                      </div>
+                      <div className="p-4 rounded-xl bg-[#15120A] border border-[#D4AF37]/40 space-y-1.5">
+                        <div className="font-bold text-[#F3DC8B]">Tier 3 — Defense, PAC &amp; Geopolitics ({policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus})</div>
+                        <div><strong>Kinetic Weapons (SIPRI / PSC 10–14):</strong> {activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'FLAGGED (0% Cap)' : 'Clear'}</div>
+                        <div><strong>DoD Dual-Use Cloud/IT:</strong> {activeStock.tier3.dodRatioPct.toFixed(2)}% ({fmtUsd(activeStock.tier3.dodAwardsUsd)}, Cap &lt;1.00%)</div>
+                        <div><strong>PAC / Lobbying (4-Yr):</strong> {activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'FLAGGED' : 'Clear'}</div>
+                        <div><strong>Geopolitical / AI Screen:</strong> {activeStock.tier3.geopoliticalFlag ? activeStock.tier3.geopoliticalFlag.summary : (currentReview.aiGeopoliticalFlag || 'Clear')}</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {expandedTile === 'entities' && (
+                    <div className="space-y-2.5">
+                      {activeStock.tier3.subsidiaries.map((sub, idx) => (
+                        <div key={idx} className="p-3.5 rounded-xl bg-[#080C12] border border-blue-900/50 flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-semibold text-white">{sub.name}</div>
+                            <div className="text-xs text-blue-200/75 mt-0.5">{sub.note}</div>
+                          </div>
+                          <span className={`font-tabular text-xs font-semibold px-2.5 py-1 rounded-full shrink-0 ${sub.status === 'FLAGGED' ? 'bg-red-950/75 text-red-300 border border-red-500/45' : sub.status === 'LOOK_THROUGH' ? 'bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40' : 'bg-[#064E3B]/65 text-emerald-200 border border-[#10B981]/35'}`}>{sub.jurisdiction}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {expandedTile === 'news' && (
+                    <div className="space-y-3">
+                      <div className="space-y-2.5">
+                        {newsItems.map((item, idx) => (
+                          <a key={idx} href={item.url} target="_blank" rel="noopener noreferrer" className="news-item block p-3.5 rounded-xl bg-[#090D0B] border border-emerald-900/60 group">
+                            <div className="flex items-center justify-between gap-2 mb-1">
+                              <span className={`font-tabular text-xs uppercase tracking-wider px-2 py-0.5 rounded font-bold ${item.kind === 'sec' ? 'bg-[#064E3B]/75 text-emerald-200 border border-[#10B981]/40' : 'bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40'}`}>{item.kind === 'sec' ? (item.badge || 'SEC') : item.source}</span>
+                              <span className="font-tabular text-xs text-emerald-100/70 flex items-center gap-1">{item.published_label} <UiIcon name="arrow-up-right" className="w-3.5 h-3.5 text-[#F3DC8B]" /></span>
+                            </div>
+                            <div className="text-sm font-medium text-[#F7F2E2] group-hover:text-[#F3DC8B]">{item.title}</div>
+                          </a>
+                        ))}
+                      </div>
+                      <div className="text-xs text-emerald-100/65 pt-2 border-t border-emerald-900/50">Headlines &amp; outbound links via public RSS; filings via U.S. SEC EDGAR (public domain). All articles remain the property of their respective publishers.</div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <MarketHeatmap
+              data={heatmapData}
+              loading={heatmapLoading}
+              mode={heatmapMode}
+              onModeChange={setHeatmapMode}
+              policyMode={policyMode}
+              onSelectTicker={handleSelectTicker}
+            />
+          </main>
+
+          <footer className="relative z-10 bg-[#0A100D]/90 border-t border-[#D4AF37]/20 px-4 sm:px-6 py-4 text-xs text-emerald-100/55">
+            <div className="w-full max-w-[2000px] mx-auto px-0 lg:px-2 flex flex-col sm:flex-row justify-between items-center gap-2">
+              <span>AuditMAL — Strictly for informational, educational, and religious screening research; not financial advice.</span>
+              <button onClick={reopenDisclaimer} className="text-[#E9CE73] font-semibold hover:underline">Legal &amp; Shariah Disclaimer</button>
+            </div>
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
+"""
+
+
+_HEATMAP_CACHE: Dict[str, Dict[str, Any]] = {}
+_HEATMAP_CACHE_TTL = 300
+_STANDARD_MARKET_UNIVERSE: List[Dict[str, Any]] = [
+    {"ticker": "AAPL", "name": "Apple Inc.", "sector": "Technology", "cap_b": 3450},
+    {"ticker": "MSFT", "name": "Microsoft Corp.", "sector": "Technology", "cap_b": 3180},
+    {"ticker": "NVDA", "name": "NVIDIA Corp.", "sector": "Technology", "cap_b": 3350},
+    {"ticker": "AVGO", "name": "Broadcom Inc.", "sector": "Technology", "cap_b": 820},
+    {"ticker": "TSM", "name": "Taiwan Semiconductor", "sector": "Technology", "cap_b": 980},
+    {"ticker": "ORCL", "name": "Oracle Corp.", "sector": "Technology", "cap_b": 470},
+    {"ticker": "AMD", "name": "Advanced Micro Devices", "sector": "Technology", "cap_b": 240},
+    {"ticker": "ADBE", "name": "Adobe Inc.", "sector": "Technology", "cap_b": 225},
+    {"ticker": "CSCO", "name": "Cisco Systems", "sector": "Technology", "cap_b": 230},
+    {"ticker": "QCOM", "name": "Qualcomm Inc.", "sector": "Technology", "cap_b": 185},
+    {"ticker": "GOOGL", "name": "Alphabet Inc.", "sector": "Communication", "cap_b": 2180},
+    {"ticker": "META", "name": "Meta Platforms", "sector": "Communication", "cap_b": 1480},
+    {"ticker": "NFLX", "name": "Netflix Inc.", "sector": "Communication", "cap_b": 360},
+    {"ticker": "TMUS", "name": "T-Mobile US", "sector": "Communication", "cap_b": 255},
+    {"ticker": "AMZN", "name": "Amazon.com Inc.", "sector": "Consumer", "cap_b": 2150},
+    {"ticker": "TSLA", "name": "Tesla Inc.", "sector": "Consumer", "cap_b": 1050},
+    {"ticker": "WMT", "name": "Walmart Inc.", "sector": "Consumer", "cap_b": 710},
+    {"ticker": "COST", "name": "Costco Wholesale", "sector": "Consumer", "cap_b": 415},
+    {"ticker": "HD", "name": "Home Depot Inc.", "sector": "Consumer", "cap_b": 405},
+    {"ticker": "PG", "name": "Procter & Gamble", "sector": "Consumer", "cap_b": 395},
+    {"ticker": "LLY", "name": "Eli Lilly & Co.", "sector": "Healthcare", "cap_b": 760},
+    {"ticker": "UNH", "name": "UnitedHealth Group", "sector": "Healthcare", "cap_b": 540},
+    {"ticker": "JNJ", "name": "Johnson & Johnson", "sector": "Healthcare", "cap_b": 375},
+    {"ticker": "ABBV", "name": "AbbVie Inc.", "sector": "Healthcare", "cap_b": 320},
+    {"ticker": "MRK", "name": "Merck & Co.", "sector": "Healthcare", "cap_b": 265},
+    {"ticker": "TMO", "name": "Thermo Fisher Scientific", "sector": "Healthcare", "cap_b": 215},
+    {"ticker": "BRK-B", "name": "Berkshire Hathaway", "sector": "Financials", "cap_b": 985},
+    {"ticker": "JPM", "name": "JPMorgan Chase", "sector": "Financials", "cap_b": 665},
+    {"ticker": "V", "name": "Visa Inc.", "sector": "Financials", "cap_b": 595},
+    {"ticker": "MA", "name": "Mastercard Inc.", "sector": "Financials", "cap_b": 475},
+    {"ticker": "XOM", "name": "Exxon Mobil", "sector": "Energy & Industrials", "cap_b": 520},
+    {"ticker": "CVX", "name": "Chevron Corp.", "sector": "Energy & Industrials", "cap_b": 285},
+    {"ticker": "GE", "name": "GE Aerospace", "sector": "Energy & Industrials", "cap_b": 195},
+    {"ticker": "CAT", "name": "Caterpillar Inc.", "sector": "Energy & Industrials", "cap_b": 185},
+]
+_COMPLIANT_MAP_UNIVERSE: List[Dict[str, Any]] = [
+    # Semiconductors
+    {"ticker": "TSM", "name": "Taiwan Semiconductor", "sector": "Semiconductors", "cap_b": 980, "score": 90.5},
+    {"ticker": "ASML", "name": "ASML Holding N.V.", "sector": "Semiconductors", "cap_b": 310, "score": 91.2},
+    {"ticker": "AMD", "name": "Advanced Micro Devices", "sector": "Semiconductors", "cap_b": 240, "score": 95.4},
+    {"ticker": "QCOM", "name": "Qualcomm Inc.", "sector": "Semiconductors", "cap_b": 185, "score": 88.4},
+    {"ticker": "AMAT", "name": "Applied Materials", "sector": "Semiconductors", "cap_b": 155, "score": 91.8},
+    {"ticker": "LRCX", "name": "Lam Research Corp.", "sector": "Semiconductors", "cap_b": 105, "score": 90.1},
+    {"ticker": "KLAC", "name": "KLA Corporation", "sector": "Semiconductors", "cap_b": 102, "score": 89.6},
+    {"ticker": "SNPS", "name": "Synopsys Inc.", "sector": "Semiconductors", "cap_b": 82, "score": 92.4},
+    {"ticker": "CDNS", "name": "Cadence Design Systems", "sector": "Semiconductors", "cap_b": 78, "score": 92.8},
+    {"ticker": "SMCI", "name": "Super Micro Computer", "sector": "Semiconductors", "cap_b": 32, "score": 93.9},
+    {"ticker": "ACLS", "name": "Axcelis Technologies", "sector": "Semiconductors", "cap_b": 5, "score": 90.6},
+    # Software & Tech (Standard mode also includes AAPL & NVDA)
+    {"ticker": "AAPL", "name": "Apple Inc.", "sector": "Software & Tech", "cap_b": 3450, "score": 83.5, "standard_only": True},
+    {"ticker": "NVDA", "name": "NVIDIA Corp.", "sector": "Semiconductors", "cap_b": 3350, "score": 85.5, "standard_only": True},
+    {"ticker": "ADBE", "name": "Adobe Inc.", "sector": "Software & Tech", "cap_b": 225, "score": 91.5},
+    {"ticker": "CRM", "name": "Salesforce Inc.", "sector": "Software & Tech", "cap_b": 295, "score": 89.8},
+    {"ticker": "NOW", "name": "ServiceNow Inc.", "sector": "Software & Tech", "cap_b": 205, "score": 92.1},
+    {"ticker": "INTU", "name": "Intuit Inc.", "sector": "Software & Tech", "cap_b": 185, "score": 90.4},
+    {"ticker": "SHOP", "name": "Shopify Inc.", "sector": "Software & Tech", "cap_b": 145, "score": 91.0},
+    {"ticker": "ANET", "name": "Arista Networks", "sector": "Software & Tech", "cap_b": 130, "score": 94.2},
+    # Healthcare & Biotech
+    {"ticker": "ISRG", "name": "Intuitive Surgical", "sector": "Healthcare & Biotech", "cap_b": 190, "score": 94.6},
+    {"ticker": "TMO", "name": "Thermo Fisher Scientific", "sector": "Healthcare & Biotech", "cap_b": 215, "score": 88.9},
+    {"ticker": "DHR", "name": "Danaher Corp.", "sector": "Healthcare & Biotech", "cap_b": 175, "score": 89.5},
+    {"ticker": "VRTX", "name": "Vertex Pharmaceuticals", "sector": "Healthcare & Biotech", "cap_b": 118, "score": 93.4},
+    {"ticker": "REGN", "name": "Regeneron Pharma", "sector": "Healthcare & Biotech", "cap_b": 92, "score": 92.7},
+    {"ticker": "IDXX", "name": "IDEXX Laboratories", "sector": "Healthcare & Biotech", "cap_b": 42, "score": 91.3},
+    {"ticker": "HIMS", "name": "Hims & Hers Health", "sector": "Healthcare & Biotech", "cap_b": 8, "score": 96.1},
+    # Clean Energy, Industrials & Materials
+    {"ticker": "LIN", "name": "Linde plc", "sector": "Energy & Industrials", "cap_b": 220, "score": 89.0},
+    {"ticker": "ETN", "name": "Eaton Corporation", "sector": "Energy & Industrials", "cap_b": 140, "score": 88.6},
+    {"ticker": "FAST", "name": "Fastenal Company", "sector": "Energy & Industrials", "cap_b": 46, "score": 93.2},
+    {"ticker": "FSLR", "name": "First Solar Inc.", "sector": "Energy & Industrials", "cap_b": 24, "score": 91.9},
+    {"ticker": "ENPH", "name": "Enphase Energy", "sector": "Energy & Industrials", "cap_b": 14, "score": 90.4},
+]
+
+
+async def _alpaca_chart_bars(sym: str, tf: str) -> List[Dict[str, Any]]:
+    if not ALPACA_API_KEY or not ALPACA_API_SECRET:
+        return []
+    now = datetime.datetime.now(datetime.timezone.utc)
+    tf_map = {
+        "1D": ("15Min", now - datetime.timedelta(days=3)),
+        "5D": ("1Hour", now - datetime.timedelta(days=7)),
+        "1M": ("1Day", now - datetime.timedelta(days=35)),
+        "6M": ("1Day", now - datetime.timedelta(days=190)),
+        "YTD": ("1Day", datetime.datetime(now.year, 1, 1, tzinfo=datetime.timezone.utc)),
+        "1Y": ("1Day", now - datetime.timedelta(days=370)),
+        "5Y": ("1Week", now - datetime.timedelta(days=1830)),
+    }
+    timeframe, start_dt = tf_map.get(tf, ("1Day", now - datetime.timedelta(days=370)))
+    url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(sym)}/bars"
+    params = {
+        "timeframe": timeframe,
+        "start": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "limit": 1000,
+        "adjustment": "split",
+        "feed": "iex",
+    }
+    headers = {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_API_SECRET}
+    try:
+        async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
+            resp = await client.get(url, params=params)
+            if resp.status_code != 200:
+                return []
+            raw_bars = resp.json().get("bars") or []
+        out: List[Dict[str, Any]] = []
+        for b in raw_bars:
+            ts_raw = str(b.get("t") or "")
+            if not ts_raw:
+                continue
+            t_val = ts_raw[:10] if timeframe in ("1Day", "1Week") else int(datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp())
+            out.append({
+                "time": t_val,
+                "open": round(float(b.get("o", 0)), 4),
+                "high": round(float(b.get("h", 0)), 4),
+                "low": round(float(b.get("l", 0)), 4),
+                "close": round(float(b.get("c", 0)), 4),
+                "volume": int(b.get("v", 0) or 0),
+            })
+        return out
+    except Exception as exc:
+        logger.warning("Alpaca chart bars failed for %s: %s", sym, exc)
+        return []
+
+
+async def _alpaca_batch_snapshots(tickers: List[str]) -> Dict[str, Dict[str, float]]:
+    if not ALPACA_API_KEY or not ALPACA_API_SECRET or not tickers:
+        return {}
+    url = "https://data.alpaca.markets/v2/stocks/snapshots"
+    headers = {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_API_SECRET}
+    out: Dict[str, Dict[str, float]] = {}
+    try:
+        async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
+            resp = await client.get(url, params={"symbols": ",".join(tickers), "feed": "iex"})
+            if resp.status_code != 200:
+                return {}
+            data = resp.json() or {}
+        for sym, snap in data.items():
+            if not isinstance(snap, dict):
+                continue
+            daily = snap.get("dailyBar") or {}
+            prev = snap.get("prevDailyBar") or {}
+            latest = snap.get("latestTrade") or {}
+            last_p = float(latest.get("p") or daily.get("c") or 0)
+            prev_p = float(prev.get("c") or daily.get("o") or 0)
+            if last_p > 0:
+                chg_pct = ((last_p - prev_p) / prev_p * 100.0) if prev_p > 0 else 0.0
+                out[sym] = {"price": round(last_p, 2), "change_pct": round(chg_pct, 2)}
+    except Exception as exc:
+        logger.warning("Alpaca batch snapshots failed: %s", exc)
+    return out
+
+
+def _fetch_batch_live_quotes(tickers: List[str]) -> Dict[str, Dict[str, float]]:
+    out: Dict[str, Dict[str, float]] = {}
+    if not tickers:
+        return out
+    try:
+        df = yf.download(tickers, period="5d", interval="1d", group_by="ticker", threads=True, progress=False)
+        for sym in tickers:
+            try:
+                sub = df[sym] if len(tickers) > 1 and sym in df else df
+                closes = sub["Close"].dropna()
+                if len(closes) >= 2:
+                    last_p = float(closes.iloc[-1])
+                    prev_p = float(closes.iloc[-2])
+                    chg_pct = ((last_p - prev_p) / prev_p * 100.0) if prev_p else 0.0
+                    out[sym] = {"price": round(last_p, 2), "change_pct": round(chg_pct, 2)}
+                elif len(closes) == 1:
+                    out[sym] = {"price": round(float(closes.iloc[-1]), 2), "change_pct": 0.0}
+            except Exception:
+                continue
+    except Exception as exc:
+        logger.warning("Batch heatmap quote fetch failed: %s", exc)
+    return out
+
+
+@app.get("/api/market/heatmap")
+async def get_market_heatmap(
+    mode: str = Query("standard", pattern="^(standard|compliant)$"),
+    policy: str = Query("STRICT", pattern="^(STRICT|STANDARD)$"),
+):
+    cache_key = f"{mode}|{policy}"
+    now = time.time()
+    cached = _HEATMAP_CACHE.get(cache_key)
+    if cached and (now - cached["ts"] < _HEATMAP_CACHE_TTL):
+        return cached["payload"]
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    if mode == "standard":
+        syms = [row["ticker"] for row in _STANDARD_MARKET_UNIVERSE]
+        quotes = await _alpaca_batch_snapshots(syms)
+        if not quotes:
+            quotes = await asyncio.to_thread(_fetch_batch_live_quotes, syms)
+        for row in _STANDARD_MARKET_UNIVERSE:
+            q = quotes.get(row["ticker"]) or {}
+            sec = row["sector"]
+            grouped.setdefault(sec, []).append({
+                "ticker": row["ticker"],
+                "name": row["name"],
+                "sector": sec,
+                "market_cap_b": row["cap_b"],
+                "price": q.get("price"),
+                "change_pct": q.get("change_pct", 0.0),
+                "score": None,
+            })
+    else:
+        eligible = []
+        for row in _COMPLIANT_MAP_UNIVERSE:
+            sym = row["ticker"]
+            if row.get("standard_only") and policy == "STRICT":
+                continue
+            if sym in PROHIBITED_SERVICES_REGISTRY:
+                continue
+            geo = GEOPOLITICAL_EXCLUSIONS.get(sym)
+            if geo and (policy == "STRICT" or geo.get("mode") != "STRICT"):
+                continue
+            eligible.append(row)
+
+        syms = [row["ticker"] for row in eligible]
+        quotes = await _alpaca_batch_snapshots(syms)
+        if not quotes:
+            quotes = await asyncio.to_thread(_fetch_batch_live_quotes, syms)
+        for row in eligible:
+            sym = row["ticker"]
+            q = quotes.get(sym) or {}
+            sec = row["sector"]
+            score = row["score"]
+            cached_audit = get_cached_audit(sym)
+            if cached_audit:
+                cached_quote = get_cached_quote(sym, ttl_sec=86400 * 30) or {}
+                merged = {**cached_quote, **cached_audit}
+                if merged.get("market_cap_36m_usd"):
+                    snap = _evaluate_holding_snapshot(merged, policy_mode=policy)
+                    if snap["status"] == "NON_COMPLIANT":
+                        continue
+            grouped.setdefault(sec, []).append({
+                "ticker": sym,
+                "name": row["name"],
+                "sector": sec,
+                "market_cap_b": row["cap_b"],
+                "price": q.get("price"),
+                "change_pct": q.get("change_pct", 0.0),
+                "score": score,
+            })
+
+    sectors_list = [
+        {"sector": sec, "stocks": sorted(stocks, key=lambda x: x["market_cap_b"], reverse=True)}
+        for sec, stocks in grouped.items()
+        if stocks
+    ]
+    payload = {
+        "mode": mode,
+        "policy": policy,
+        "sectors": sectors_list,
+        "total_count": sum(len(s["stocks"]) for s in sectors_list),
+    }
+    _HEATMAP_CACHE[cache_key] = {"ts": now, "payload": payload}
+    return payload
+
+
+_NEWS_CACHE: Dict[str, Dict[str, Any]] = {}
+_NEWS_CACHE_TTL = 600
+_SEC_FORM_LABELS = {
+    "8-K": "Current Report (Material Event)",
+    "10-Q": "Quarterly Financial Report",
+    "10-K": "Annual Financial Report",
+    "6-K": "Foreign Issuer Current Report",
+    "20-F": "Foreign Issuer Annual Report",
+    "DEF 14A": "Proxy Statement",
+    "4": "Insider Ownership Filing",
+}
+
+
+async def _fetch_sec_recent_filings(cik: str) -> List[Dict[str, Any]]:
+    digits = re.sub(r"\D", "", str(cik or ""))
+    if not digits:
+        return []
+    cik10 = digits.zfill(10)
+    cik_int = str(int(digits))
+    url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
+    items: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": SEC_USER_AGENT}) as client:
+            resp = await client.get(url)
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+        recent = (data.get("filings") or {}).get("recent") or {}
+        forms = recent.get("form") or []
+        dates = recent.get("filingDate") or []
+        accessions = recent.get("accessionNumber") or []
+        docs = recent.get("primaryDocument") or []
+        descs = recent.get("primaryDocDescription") or []
+        for i in range(min(len(forms), len(dates), len(accessions))):
+            form = str(forms[i] or "").strip()
+            if form not in _SEC_FORM_LABELS:
+                continue
+            fdate = str(dates[i] or "").strip()
+            acc = str(accessions[i] or "").strip()
+            acc_nodash = acc.replace("-", "")
+            pdoc = str(docs[i] if i < len(docs) else "").strip()
+            pdesc = str(descs[i] if i < len(descs) else "").strip()
+            filing_url = (
+                f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nodash}/{pdoc}"
+                if pdoc
+                else f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik10}&type={quote_plus(form)}"
+            )
+            try:
+                ts = datetime.datetime.strptime(fdate, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc).timestamp()
+            except Exception:
+                ts = 0.0
+            label = _SEC_FORM_LABELS[form]
+            title = f"SEC Form {form} — {pdesc or label}"
+            items.append({
+                "kind": "sec",
+                "badge": f"SEC {form}",
+                "source": "U.S. SEC EDGAR",
+                "title": title,
+                "url": filing_url,
+                "published_label": fdate,
+                "published_ts": ts,
+            })
+            if len(items) >= 6:
+                break
+    except Exception as exc:
+        logger.warning("SEC filings fetch failed for CIK %s: %s", cik10, exc)
+    return items
+
+
+async def _fetch_google_news_rss(ticker: str, company_name: str) -> List[Dict[str, Any]]:
+    clean_name = re.sub(r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|Co\.?|Holdings|Group|Class [A-Z])\b", "", company_name or "", flags=re.I).strip(" ,.-/")
+    query = f'"{clean_name}" OR {ticker} stock' if clean_name and len(clean_name) >= 3 else f"{ticker} stock"
+    rss_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+    items: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": SEC_USER_AGENT}) as client:
+            resp = await client.get(rss_url)
+            if resp.status_code != 200:
+                return []
+            root = ET.fromstring(resp.text)
+        for el in root.findall("./channel/item"):
+            raw_title = (el.findtext("title") or "").strip()
+            link = (el.findtext("link") or "").strip()
+            pub_raw = (el.findtext("pubDate") or "").strip()
+            source_el = el.find("source")
+            source_name = (source_el.text or "").strip() if source_el is not None and source_el.text else "News Publisher"
+            if not raw_title or not link:
+                continue
+            # Strictly metadata only: strip trailing publisher suffix from headline; never reproduce article body/snippets.
+            if source_name and raw_title.endswith(f" - {source_name}"):
+                headline = raw_title[: -(len(source_name) + 3)].strip()
+            else:
+                headline = raw_title
+            ts = 0.0
+            pub_label = "Recent"
+            if pub_raw:
+                try:
+                    dt = parsedate_to_datetime(pub_raw)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=datetime.timezone.utc)
+                    ts = dt.timestamp()
+                    pub_label = dt.strftime("%b %d")
+                except Exception:
+                    pass
+            items.append({
+                "kind": "rss",
+                "badge": "NEWS",
+                "source": source_name,
+                "title": headline,
+                "url": link,
+                "published_label": pub_label,
+                "published_ts": ts,
+            })
+            if len(items) >= 8:
+                break
+    except Exception as exc:
+        logger.warning("Google News RSS fetch failed for %s: %s", ticker, exc)
+    return items
+
+
+async def _fetch_finnhub_company_news(ticker: str) -> List[Dict[str, Any]]:
+    if not FINNHUB_API_KEY:
+        return []
+    today = datetime.date.today()
+    from_dt = (today - datetime.timedelta(days=21)).isoformat()
+    url = "https://finnhub.io/api/v1/company-news"
+    items: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(url, params={"symbol": ticker, "from": from_dt, "to": today.isoformat(), "token": FINNHUB_API_KEY})
+            if resp.status_code != 200:
+                return []
+            rows = resp.json() or []
+        for r in rows:
+            headline = str(r.get("headline") or "").strip()
+            link = str(r.get("url") or "").strip()
+            source = str(r.get("source") or "Finnhub").strip()
+            ts = float(r.get("datetime") or 0.0)
+            if not headline or not link:
+                continue
+            pub_label = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%b %d") if ts > 0 else "Recent"
+            items.append({
+                "kind": "rss",
+                "badge": "NEWS",
+                "source": source,
+                "title": headline,
+                "url": link,
+                "published_label": pub_label,
+                "published_ts": ts,
+            })
+            if len(items) >= 8:
+                break
+    except Exception as exc:
+        logger.warning("Finnhub news fetch failed for %s: %s", ticker, exc)
+    return items
+
+
+async def _fetch_marketaux_news(ticker: str) -> List[Dict[str, Any]]:
+    if not MARKETAUX_API_KEY:
+        return []
+    url = "https://api.marketaux.com/v1/news/all"
+    items: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(url, params={"symbols": ticker, "filter_entities": "true", "language": "en", "limit": 8, "api_token": MARKETAUX_API_KEY})
+            if resp.status_code != 200:
+                return []
+            rows = (resp.json() or {}).get("data") or []
+        for r in rows:
+            headline = str(r.get("title") or "").strip()
+            link = str(r.get("url") or "").strip()
+            source = str(r.get("source") or "Marketaux").strip()
+            pub_raw = str(r.get("published_at") or "").strip()
+            if not headline or not link:
+                continue
+            ts = 0.0
+            pub_label = "Recent"
+            if pub_raw:
+                try:
+                    dt = datetime.datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+                    ts = dt.timestamp()
+                    pub_label = dt.strftime("%b %d")
+                except Exception:
+                    pass
+            items.append({
+                "kind": "rss",
+                "badge": "NEWS",
+                "source": source,
+                "title": headline,
+                "url": link,
+                "published_label": pub_label,
+                "published_ts": ts,
+            })
+    except Exception as exc:
+        logger.warning("Marketaux news fetch failed for %s: %s", ticker, exc)
+    return items
+
+
+async def _fetch_gdelt_news(ticker: str, company_name: str) -> List[Dict[str, Any]]:
+    clean_name = re.sub(r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|Co\.?|Holdings|Group|Class [A-Z])\b", "", company_name or "", flags=re.I).strip(" ,.-/")
+    q = f'"{clean_name}" sourcelang:eng' if clean_name and len(clean_name) >= 3 else f"{ticker} stock sourcelang:eng"
+    url = "https://api.gdeltproject.org/api/v2/doc/doc"
+    items: List[Dict[str, Any]] = []
+    try:
+        async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": SEC_USER_AGENT}) as client:
+            resp = await client.get(url, params={"query": q, "mode": "ArtList", "maxrecords": 8, "format": "json", "sort": "DateDesc"})
+            if resp.status_code != 200:
+                return []
+            rows = (resp.json() or {}).get("articles") or []
+        for r in rows:
+            headline = str(r.get("title") or "").strip()
+            link = str(r.get("url") or "").strip()
+            source = str(r.get("domain") or "GDELT").strip()
+            seen = str(r.get("seendate") or "").strip()
+            if not headline or not link:
+                continue
+            ts = 0.0
+            pub_label = "Recent"
+            if seen:
+                try:
+                    dt = datetime.datetime.strptime(seen[:15], "%Y%m%dT%H%M%S").replace(tzinfo=datetime.timezone.utc)
+                    ts = dt.timestamp()
+                    pub_label = dt.strftime("%b %d")
+                except Exception:
+                    pass
+            items.append({
+                "kind": "rss",
+                "badge": "NEWS",
+                "source": source,
+                "title": headline,
+                "url": link,
+                "published_label": pub_label,
+                "published_ts": ts,
+            })
+    except Exception as exc:
+        logger.warning("GDELT news fetch failed for %s: %s", ticker, exc)
+    return items
+
+
+@app.get("/api/stock/{ticker}/news")
+async def get_stock_news(
+    ticker: str,
+    name: str = Query(""),
+    cik: str = Query(""),
+):
+    sym = re.sub(r"[^A-Z0-9.\-]", "", (ticker or "").upper())
+    if not sym:
+        raise HTTPException(status_code=400, detail="Invalid ticker symbol.")
+    cache_key = f"{sym}|{cik}"
+    now = time.time()
+    cached = _NEWS_CACHE.get(cache_key)
+    if cached and (now - cached["ts"] < _NEWS_CACHE_TTL):
+        return cached["payload"]
+
+    async def _get_news_provider() -> tuple[List[Dict[str, Any]], str]:
+        if FINNHUB_API_KEY:
+            rows = await _fetch_finnhub_company_news(sym)
+            if rows:
+                return rows, "Finnhub Company News API"
+        if MARKETAUX_API_KEY:
+            rows = await _fetch_marketaux_news(sym)
+            if rows:
+                return rows, "Marketaux Financial News API"
+        rows = await _fetch_gdelt_news(sym, name)
+        if rows:
+            return rows, "GDELT 2.0 Open News Metadata"
+        rows = await _fetch_google_news_rss(sym, name)
+        return rows, "Public RSS Metadata"
+
+    sec_items, (news_items, news_src) = await asyncio.gather(
+        _fetch_sec_recent_filings(cik),
+        _get_news_provider(),
+    )
+    combined = sorted(sec_items + news_items, key=lambda x: x.get("published_ts", 0.0), reverse=True)
+    payload = {
+        "ticker": sym,
+        "items": combined,
+        "sources": ["U.S. SEC EDGAR (Public Domain)", news_src],
+        "legal_notice": f"Filings via U.S. SEC EDGAR (public domain); headlines & outbound links via {news_src}. All articles remain the property of their respective publishers.",
+    }
+    _NEWS_CACHE[cache_key] = {"ts": now, "payload": payload}
+    return payload
+
+
+@app.get("/api/whitepaper/pdf")
+async def serve_whitepaper_pdf(download: bool = Query(False)):
+    if not os.path.isfile(WHITEPAPER_PDF_PATH):
+        raise HTTPException(status_code=404, detail="Whitepaper PDF not found on server.")
+    if download:
+        return FileResponse(
+            WHITEPAPER_PDF_PATH,
+            media_type="application/pdf",
+            filename="AuditMAL_Whitepaper_v1.0.pdf",
+        )
+    return FileResponse(
+        WHITEPAPER_PDF_PATH,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="AuditMAL_Whitepaper_v1.0.pdf"'},
+    )
+
+
+FAVICON_SVG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favicon.svg")
+
+
+@app.get("/favicon.svg")
+@app.get("/favicon.ico")
+async def serve_favicon():
+    if not os.path.isfile(FAVICON_SVG_PATH):
+        raise HTTPException(status_code=404, detail="Favicon not found.")
+    return FileResponse(FAVICON_SVG_PATH, media_type="image/svg+xml")
+
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_app():
+    return HTML_PAGE
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
