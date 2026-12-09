@@ -1236,9 +1236,23 @@ async def health():
     except Exception:
         pass
 
+    active_sources = []
+    if ALPACA_API_KEY and ALPACA_API_SECRET:
+        active_sources.append("Alpaca")
+    if FINNHUB_API_KEY:
+        active_sources.append("Finnhub")
+    if MARKETAUX_API_KEY:
+        active_sources.append("Marketaux")
+    active_sources.append("SEC EDGAR")
+
     return {
         "status": "ok",
         "quarter": _current_quarter_key(),
+        "data_sources": active_sources,
+        "alpaca": bool(ALPACA_API_KEY and ALPACA_API_SECRET),
+        "finnhub": bool(FINNHUB_API_KEY),
+        "marketaux": bool(MARKETAUX_API_KEY),
+        "sec_edgar": True,
         "tickerbot": tb_status,
         "yfinance": True,
         "ollama_reachable": ollama_ok,
@@ -3587,7 +3601,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
       useEffect(() => {
     fetchWithTimeout(`${API_BASE_URL}/api/health`)
-      .then((r) => r.json().then((j) => r.ok ? setBackendStatus(`Live: yfinance + Tickerbot (${j.quarter})`) : setApiError(j.detail)))
+      .then((r) => r.json().then((j) => r.ok ? setBackendStatus(`Live: ${(j.data_sources && j.data_sources.length ? j.data_sources : ['SEC EDGAR']).join(' + ')} (${j.quarter})`) : setApiError(j.detail)))
       .catch(() => setApiError('Backend health check failed'));
   }, []);
 
