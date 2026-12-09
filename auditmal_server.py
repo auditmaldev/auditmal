@@ -3385,9 +3385,22 @@ HTML_PAGE = """<!DOCTYPE html>
       );
     }
 
+    function parseAuditmalUrl() {
+      const pathMatch = (window.location.pathname || '').match(/^\/stock\/([A-Za-z0-9.\-^]{1,15})\/?$/);
+      const params = new URLSearchParams(window.location.search || '');
+      const rawTicker = (pathMatch ? decodeURIComponent(pathMatch[1]) : (params.get('ticker') || '')).trim().toUpperCase();
+      const rawMode = (params.get('mode') || '').trim().toUpperCase();
+      return {
+        ticker: rawTicker || null,
+        mode: rawMode === 'STANDARD' ? 'STANDARD' : rawMode === 'STRICT' ? 'STRICT' : null,
+      };
+    }
+
     function App() {
-      const [policyMode, setPolicyMode] = useState('STRICT');
-      const [selectedTicker, setSelectedTicker] = useState('AAPL');
+      const initialUrl = useMemo(() => parseAuditmalUrl(), []);
+      const [policyMode, setPolicyMode] = useState(initialUrl.mode || 'STRICT');
+      const [selectedTicker, setSelectedTicker] = useState(initialUrl.ticker || 'AAPL');
+      const [copiedLink, setCopiedLink] = useState(false);
       const [searchQuery, setSearchQuery] = useState('');
       const [debouncedQuery, setDebouncedQuery] = useState('');
       const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -3587,7 +3600,47 @@ HTML_PAGE = """<!DOCTYPE html>
       const dismissDisclaimer = () => { setDisclaimerDismissed(true); sessionStorage.setItem('disclaimerDismissed', 'true'); };
       const reopenDisclaimer = () => { setDisclaimerDismissed(false); sessionStorage.removeItem('disclaimerDismissed'); };
 
-      const handleSelectTicker = useCallback(async (sym, forceRefresh = false) => {
+      const syncUrl = useCallback((view, ticker, mode, replace = false) => {
+        try {
+          const modeQuery = mode === 'STANDARD' ? '?mode=STANDARD' : '';
+          const nextUrl = (view === 'detail' && ticker)
+            ? `/stock/${encodeURIComponent(ticker)}${modeQuery}`
+            : `/${modeQuery}`;
+          const curUrl = `${window.location.pathname}${window.location.search}`;
+          if (curUrl !== nextUrl) {
+            if (replace) window.history.replaceState({ view, ticker, mode }, '', nextUrl);
+            else window.history.pushState({ view, ticker, mode }, '', nextUrl);
+          }
+          document.title = (view === 'detail' && ticker)
+            ? `${ticker} — AuditMAL Shariah & Ethical Screener`
+            : 'AuditMAL — Private-Wealth Shariah & Ethical Equity Screener';
+        } catch (_) {}
+      }, []);
+
+      const goHome = useCallback(() => {
+        setActiveView('home');
+        syncUrl('home', null, policyMode, false);
+      }, [policyMode, syncUrl]);
+
+      const handleCopyShareLink = useCallback(() => {
+        const url = window.location.href;
+        const done = () => {
+          setCopiedLink(true);
+          setTimeout(() => setCopiedLink(false), 2000);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).then(done).catch(() => {});
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = url;
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand('copy'); done(); } catch (_) {}
+          document.body.removeChild(ta);
+        }
+      }, []);
+
+      const handleSelectTicker = useCallback(async (sym, forceRefresh = false, skipPush = false) => {
         const clean = sym.trim().toUpperCase();
         if (!clean) return;
         setIsSearchOpen(false);
@@ -3598,6 +3651,7 @@ HTML_PAGE = """<!DOCTYPE html>
         setSelectedTicker(clean);
         setActiveView('detail');
         setTimeframe('1Y');
+        if (!skipPush) syncUrl('detail', clean, policyMode, false);
     setProhibitedOpen(false);
         setIsLoading(true);
         if (forceRefresh) {
@@ -3625,7 +3679,31 @@ HTML_PAGE = """<!DOCTYPE html>
         } finally {
           setIsLoading(false);
         }
+      }, [policyMode, syncUrl]);
+
+      useEffect(() => {
+        const parsed = parseAuditmalUrl();
+        if (parsed.ticker) {
+          syncUrl('detail', parsed.ticker, parsed.mode || policyMode, true);
+          handleSelectTicker(parsed.ticker, false, true);
+        }
+        const onPopState = () => {
+          const next = parseAuditmalUrl();
+          if (next.mode) setPolicyMode(next.mode);
+          if (next.ticker) {
+            handleSelectTicker(next.ticker, false, true);
+          } else {
+            setActiveView('home');
+            document.title = 'AuditMAL — Private-Wealth Shariah & Ethical Equity Screener';
+          }
+        };
+        window.addEventListener('popstate', onPopState);
+        return () => window.removeEventListener('popstate', onPopState);
       }, []);
+
+      useEffect(() => {
+        syncUrl(activeView, activeView === 'detail' ? selectedTicker : null, policyMode, true);
+      }, [policyMode, activeView, selectedTicker, syncUrl]);
 
       const handleTimeframeChange = async (tf) => {
         setTimeframe(tf);
@@ -3825,7 +3903,7 @@ HTML_PAGE = """<!DOCTYPE html>
           )}
           <header className="sticky top-0 z-40 backdrop-blur-xl bg-[#080B09]/88 border-b border-[#D4AF37]/20">
             <div className="w-full max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
-              <button onClick={() => setActiveView('home')} className="flex items-center gap-3 text-left group shrink-0">
+              <button onClick={goHome} className="flex items-center gap-3 text-left group shrink-0">
                 <RubElHizbBrandMark size={38} />
                 <div>
                   <div className="flex items-center gap-2">
@@ -4177,9 +4255,10 @@ HTML_PAGE = """<!DOCTYPE html>
             ) : (
               <div className="space-y-5 anim-fade">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <button onClick={() => setActiveView('home')} className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#0F1612] border border-emerald-900/70 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"><UiIcon name="arrow-left" className="w-3.5 h-3.5 text-[#D4AF37]" /> Back to Overview</button>
+                  <button onClick={goHome} className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#0F1612] border border-emerald-900/70 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"><UiIcon name="arrow-left" className="w-3.5 h-3.5 text-[#D4AF37]" /> Back to Overview</button>
                   <div className="flex items-center gap-2 text-[11px] font-tabular">
                     <span className="px-2.5 py-1 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-emerald-200/70">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
+                    <button onClick={handleCopyShareLink} className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-semibold transition-colors ${copiedLink ? 'bg-[#064E3B]/75 border-[#10B981]/60 text-emerald-200' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title="Copy shareable link to this stock"><UiIcon name={copiedLink ? 'check' : 'external-link'} className="w-3.5 h-3.5 text-[#D4AF37]" /> {copiedLink ? 'Link Copied' : 'Share Link'}</button>
                     <button onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors disabled:opacity-65" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} /> {isLoading ? 'Auditing...' : 'Re-Audit'}</button>
                   </div>
                 </div>
@@ -5252,7 +5331,8 @@ async def serve_favicon():
 
 
 @app.get("/", response_class=HTMLResponse)
-async def serve_app():
+@app.get("/stock/{ticker}", response_class=HTMLResponse)
+async def serve_app(ticker: Optional[str] = None):
     return HTML_PAGE
 
 
