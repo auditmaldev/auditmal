@@ -3441,6 +3441,13 @@ HTML_PAGE = """<!DOCTYPE html>
       const [approvedStocks, setApprovedStocks] = useState([]);
       const [approvedLoading, setApprovedLoading] = useState(true);
       const [menuOpen, setMenuOpen] = useState(false);
+      const [watchlistOpen, setWatchlistOpen] = useState(false);
+      const [watchlist, setWatchlist] = useState(() => {
+        try {
+          const saved = JSON.parse(localStorage.getItem('auditmal_watchlist_v1') || '[]');
+          return Array.isArray(saved) ? saved : [];
+        } catch (_) { return []; }
+      });
       const [whitepaperOpen, setWhitepaperOpen] = useState(false);
       const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
       const [portfolioOpen, setPortfolioOpen] = useState(false);
@@ -3449,6 +3456,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const heroSearchRef = useRef(null);
       const cmdInputRef = useRef(null);
       const menuRef = useRef(null);
+      const watchlistRef = useRef(null);
       const newsReelRef = useRef(null);
       const approvedReelRef = useRef(null);
 
@@ -3502,6 +3510,7 @@ HTML_PAGE = """<!DOCTYPE html>
             setWhitepaperOpen(false);
             setPortfolioOpen(false);
             setMenuOpen(false);
+            setWatchlistOpen(false);
             setExpandedTile(null);
           }
         };
@@ -3820,9 +3829,40 @@ HTML_PAGE = """<!DOCTYPE html>
           const inHeroSearch = heroSearchRef.current && heroSearchRef.current.contains(e.target);
           if (!inHeaderSearch && !inHeroSearch) setIsSearchOpen(false);
           if (menuRef.current && !menuRef.current.contains(e.target)) setMenuOpen(false);
+          if (watchlistRef.current && !watchlistRef.current.contains(e.target)) setWatchlistOpen(false);
         };
         document.addEventListener('mousedown', onDown);
         return () => document.removeEventListener('mousedown', onDown);
+      }, []);
+
+      useEffect(() => {
+        try { localStorage.setItem('auditmal_watchlist_v1', JSON.stringify(watchlist)); } catch (_) {}
+      }, [watchlist]);
+
+      const isWatched = useCallback((sym) => watchlist.some((w) => w.ticker === String(sym || '').toUpperCase()), [watchlist]);
+
+      const toggleWatchlist = useCallback((stockObj, evalObj) => {
+        const sym = String(stockObj?.ticker || '').trim().toUpperCase();
+        if (!sym) return;
+        setWatchlist((prev) => {
+          if (prev.some((w) => w.ticker === sym)) {
+            return prev.filter((w) => w.ticker !== sym);
+          }
+          return [{
+            ticker: sym,
+            name: stockObj?.name || sym,
+            price: stockObj?.price ?? null,
+            changePct: stockObj?.changePct ?? null,
+            score: evalObj?.totalScore ?? null,
+            status: evalObj?.overallStatus || null,
+            addedAt: Date.now(),
+          }, ...prev];
+        });
+      }, []);
+
+      const removeFromWatchlist = useCallback((sym) => {
+        const clean = String(sym || '').trim().toUpperCase();
+        setWatchlist((prev) => prev.filter((w) => w.ticker !== clean));
       }, []);
 
       const activeStock = auditedStocksMap[selectedTicker] || buildStockRecordFromBackend({ ticker: selectedTicker, company_name: selectedTicker });
@@ -3874,6 +3914,29 @@ HTML_PAGE = """<!DOCTYPE html>
         () => evaluateDeterministicAudit(activeStock, policyMode, currentReview),
         [activeStock, policyMode, currentReview]
       );
+
+      useEffect(() => {
+        if (activeView !== 'detail' || !activeStock?.ticker || !auditedStocksMap[activeStock.ticker]) return;
+        setWatchlist((prev) => {
+          const idx = prev.findIndex((w) => w.ticker === activeStock.ticker);
+          if (idx === -1) return prev;
+          const cur = prev[idx];
+          const nextItem = {
+            ...cur,
+            name: activeStock.name || cur.name,
+            price: activeStock.price ?? cur.price,
+            changePct: activeStock.changePct ?? cur.changePct,
+            score: activeEval.totalScore ?? cur.score,
+            status: activeEval.overallStatus || cur.status,
+          };
+          if (cur.name === nextItem.name && cur.price === nextItem.price && cur.changePct === nextItem.changePct && cur.score === nextItem.score && cur.status === nextItem.status) {
+            return prev;
+          }
+          const copy = [...prev];
+          copy[idx] = nextItem;
+          return copy;
+        });
+      }, [activeView, activeStock, activeEval, auditedStocksMap]);
 
       const fmtUsd = (v) => v == null ? 'N/A' : v >= 1e12 ? `$${(v/1e12).toFixed(2)}T` : v >= 1e9 ? `$${(v/1e9).toFixed(2)}B` : v >= 1e6 ? `$${(v/1e6).toFixed(1)}M` : `$${Number(v).toLocaleString()}`;
       const divNum = Math.max(0, parseFloat(dividendInput) || 0);
@@ -3941,6 +4004,74 @@ HTML_PAGE = """<!DOCTYPE html>
                   <UiIcon name="file-text" className="w-4 h-4 text-[#D4AF37]" />
                   <span className="hidden lg:inline">Whitepaper</span>
                 </button>
+                <div ref={watchlistRef} className="relative">
+                  <button
+                    onClick={() => setWatchlistOpen((o) => !o)}
+                    className={`inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${watchlistOpen ? 'bg-[#D4AF37]/20 border-[#D4AF37]/70 text-[#F3DC8B]' : 'bg-[#0F1612] hover:bg-[#131D17] border-[#D4AF37]/35 hover:border-[#D4AF37]/70 text-[#E9CE73]'}`}
+                    title="Starred Watchlist"
+                    aria-label="Open Watchlist"
+                  >
+                    <svg className="w-4 h-4 text-[#D4AF37]" fill={watchlist.length > 0 ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.9"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg>
+                    <span className="hidden sm:inline">Watchlist</span>
+                    <span className="font-tabular text-[10px] px-1.5 py-0.5 rounded-full bg-[#080B09]/80 text-[#E9CE73] border border-[#D4AF37]/35">{watchlist.length}</span>
+                  </button>
+                  {watchlistOpen && (
+                    <div className="anim-fade absolute right-0 mt-2 w-80 sm:w-96 bg-[#0B120E] text-[#E7EFEA] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.85)] border border-[#D4AF37]/40 overflow-hidden z-50">
+                      <div className="px-4 py-3 border-b border-emerald-900/60 flex items-center justify-between gap-2 bg-[#0F1813]">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[#D4AF37] text-sm">★</span>
+                          <span className="font-luxury text-base font-bold text-[#F3DC8B]">Watchlist</span>
+                          <span className="font-tabular text-[10px] px-2 py-0.5 rounded-full bg-[#080B09] text-emerald-200/80 border border-emerald-800/60">{watchlist.length}</span>
+                        </div>
+                        <span className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/55">Monitored</span>
+                      </div>
+                      {watchlist.length === 0 ? (
+                        <div className="px-5 py-7 text-center space-y-1.5">
+                          <div className="text-xs font-semibold text-[#F7F2E2]">No starred stocks yet</div>
+                          <div className="text-[11px] text-emerald-100/60 leading-relaxed">Open any stock and click <span className="text-[#F3DC8B] font-semibold">★ Watch</span> to monitor it here without adding it to your Portfolio.</div>
+                        </div>
+                      ) : (
+                        <div className="max-h-96 overflow-y-auto divide-y divide-emerald-950/80">
+                          {watchlist.map((item) => (
+                            <div key={item.ticker} className="flex items-center justify-between gap-2 px-3.5 py-2.5 hover:bg-[#064E3B]/30 transition-colors">
+                              <button
+                                onClick={() => { setWatchlistOpen(false); handleSelectTicker(item.ticker); }}
+                                className="flex-1 min-w-0 flex items-center justify-between gap-2.5 text-left"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <TickerEmblem ticker={item.ticker} size={32} />
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="font-tabular font-bold text-sm text-[#F3DC8B]">{item.ticker}</span>
+                                      {item.score != null && (
+                                        <span className={`font-tabular text-[10px] font-bold px-1.5 py-0.5 rounded-full ${statusBadgeClasses(item.status)}`}>{item.score}</span>
+                                      )}
+                                    </div>
+                                    <div className="text-[11px] text-emerald-100/65 truncate">{item.name}</div>
+                                  </div>
+                                </div>
+                                <div className="text-right font-tabular shrink-0">
+                                  <div className="text-xs font-bold text-white">{item.price != null ? `$${Number(item.price).toFixed(2)}` : '—'}</div>
+                                  {item.changePct != null && (
+                                    <div className={`text-[10px] font-semibold ${item.changePct >= 0 ? 'text-emerald-300' : 'text-red-400'}`}>{item.changePct >= 0 ? '+' : ''}{Number(item.changePct).toFixed(2)}%</div>
+                                  )}
+                                </div>
+                              </button>
+                              <button
+                                onClick={(e) => { e.stopPropagation(); removeFromWatchlist(item.ticker); }}
+                                className="p-1.5 rounded-lg text-emerald-200/45 hover:text-red-300 hover:bg-red-950/50 transition-colors shrink-0"
+                                title={`Remove ${item.ticker} from Watchlist`}
+                                aria-label={`Remove ${item.ticker} from Watchlist`}
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
                 <button
                   onClick={() => { refreshPortfolio(); setPortfolioOpen(true); }}
                   className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#064E3B]/55 hover:bg-[#064E3B]/85 border border-[#10B981]/35 hover:border-[#D4AF37]/55 text-xs font-semibold text-emerald-100 transition-all"
@@ -4258,6 +4389,7 @@ HTML_PAGE = """<!DOCTYPE html>
                   <button onClick={goHome} className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#0F1612] border border-emerald-900/70 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"><UiIcon name="arrow-left" className="w-3.5 h-3.5 text-[#D4AF37]" /> Back to Overview</button>
                   <div className="flex items-center gap-2 text-[11px] font-tabular">
                     <span className="px-2.5 py-1 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-emerald-200/70">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
+                    <button onClick={() => toggleWatchlist(activeStock, activeEval)} className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-semibold transition-colors ${isWatched(activeStock.ticker) ? 'bg-[#D4AF37]/20 border-[#D4AF37]/75 text-[#F3DC8B]' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title={isWatched(activeStock.ticker) ? 'Remove from Watchlist' : 'Star to add to Watchlist'}><svg className="w-3.5 h-3.5 text-[#D4AF37]" fill={isWatched(activeStock.ticker) ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg> {isWatched(activeStock.ticker) ? 'Watching' : 'Watch'}</button>
                     <button onClick={handleCopyShareLink} className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-semibold transition-colors ${copiedLink ? 'bg-[#064E3B]/75 border-[#10B981]/60 text-emerald-200' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title="Copy shareable link to this stock"><UiIcon name={copiedLink ? 'check' : 'external-link'} className="w-3.5 h-3.5 text-[#D4AF37]" /> {copiedLink ? 'Link Copied' : 'Share Link'}</button>
                     <button onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors disabled:opacity-65" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} /> {isLoading ? 'Auditing...' : 'Re-Audit'}</button>
                   </div>
