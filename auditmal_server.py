@@ -1482,17 +1482,35 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
     audit_cached = audit_data is not None
 
     tb_row: Dict[str, Any] = {}
-    if not audit_cached:
+    if not audit_cached and tb.api_key:
         try:
             tb_row = await tb.get_ticker(sym)
         except TickerbotError:
             tb_row = {}
 
+    has_official_keys = bool((ALPACA_API_KEY and ALPACA_API_SECRET) or FINNHUB_API_KEY)
+    yf_called = False
     if not quote_cached or quote_data.get("market_cap_36m") is None:
-        need_fin = not audit_cached
-        if not quote_cached:
-            quote_data = await asyncio.to_thread(_yf_fetch_quote_and_36m, sym, need_fin)
-        quote_data = await _enrich_quote_with_official_apis(sym, quote_data)
+        if has_official_keys:
+            # Official cloud-safe APIs FIRST (Alpaca + Finnhub ~0.4s) so Yahoo Finance never blocks Render
+            quote_data = await _enrich_quote_with_official_apis(sym, quote_data or {})
+            if quote_data.get("price") is None:
+                yf_called = True
+                try:
+                    yf_q = await asyncio.wait_for(asyncio.to_thread(_yf_fetch_quote_and_36m, sym, not audit_cached), timeout=6.0)
+                    for k, v in (yf_q or {}).items():
+                        if v is not None and (quote_data.get(k) is None or (k == "bars" and not quote_data.get("bars"))):
+                            quote_data[k] = v
+                except Exception as exc:
+                    logger.warning("yfinance fallback timed out/failed for %s: %s", sym, exc)
+        else:
+            yf_called = True
+            try:
+                quote_data = await asyncio.wait_for(asyncio.to_thread(_yf_fetch_quote_and_36m, sym, not audit_cached), timeout=8.0)
+            except Exception as exc:
+                logger.warning("yfinance primary timed out/failed for %s: %s", sym, exc)
+                quote_data = quote_data or {}
+            quote_data = await _enrich_quote_with_official_apis(sym, quote_data)
         if quote_data.get("price") is not None or quote_data.get("bars"):
             save_cached_quote(sym, quote_data)
 
@@ -1554,6 +1572,21 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
                     if avg_36:
                         quote_data["market_cap_36m"] = sec_data["shares_outstanding"] * avg_36
                 save_cached_quote(sym, quote_data)
+
+        # Foreign/ADR fallback: if SEC EDGAR XBRL lacked financials and we skipped yfinance, try a 6s-capped fetch
+        if (total_revenue is None or total_debt is None or cash_and_mkt is None) and not yf_called:
+            try:
+                yf_fin = await asyncio.wait_for(asyncio.to_thread(_yf_fetch_quote_and_36m, sym, True), timeout=6.0)
+                if total_revenue is None:
+                    total_revenue = yf_fin.get("total_revenue")
+                if total_debt is None:
+                    total_debt = yf_fin.get("total_debt")
+                if cash_and_mkt is None:
+                    cash_and_mkt = yf_fin.get("cash_and_marketable")
+                if (est_interest is None or est_interest == 0.0) and yf_fin.get("interest_income") is not None:
+                    est_interest = yf_fin.get("interest_income")
+            except Exception as exc:
+                logger.warning("yfinance foreign financials fallback timed out/failed for %s: %s", sym, exc)
 
         if est_interest is None:
             est_interest = 0.0
@@ -2383,7 +2416,7 @@ HTML_PAGE = """<!DOCTYPE html>
     const API_BASE_URL = window.location.origin;
     const PREFERRED_SHARE_REGEX = /(\\.PR|-P|\\^|p[A-Z]$)/;
 
-    async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 35000) {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
       try {
