@@ -9,7 +9,7 @@ import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
 
 import httpx
