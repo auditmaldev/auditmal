@@ -976,7 +976,10 @@ class TickerbotClient:
                 r = await client.get(url, headers={"User-Agent": SEC_USER_AGENT})
                 if r.status_code != 200:
                     return {}
-                facts = r.json().get("facts", {}).get("us-gaap", {})
+                raw_json = r.json()
+                entity_name = raw_json.get("entityName")
+                dei_facts = raw_json.get("facts", {}).get("dei", {})
+                facts = raw_json.get("facts", {}).get("us-gaap", {})
         except Exception as exc:
             logger.warning("SEC XBRL fetch failed for CIK %s: %s", cik10, exc)
             return {}
@@ -993,9 +996,27 @@ class TickerbotClient:
                         return float(sorted_vals[0]["val"])
             return None
 
+        def latest_shares() -> Optional[float]:
+            candidates = [
+                (dei_facts, "EntityCommonStockSharesOutstanding"),
+                (facts, "CommonStockSharesOutstanding"),
+                (facts, "WeightedAverageNumberOfDilutedSharesOutstanding"),
+                (facts, "WeightedAverageNumberOfSharesOutstandingBasic"),
+            ]
+            for source, tag in candidates:
+                node = source.get(tag, {}).get("units", {}).get("shares", [])
+                if node:
+                    valid = [x for x in node if x.get("val") is not None and float(x["val"]) > 0]
+                    if valid:
+                        sorted_vals = sorted(valid, key=lambda x: x.get("end", ""), reverse=True)
+                        return float(sorted_vals[0]["val"])
+            return None
+
         fin_lease_cur = latest_usd(["FinanceLeaseLiabilityCurrent"]) or 0.0
         fin_lease_non = latest_usd(["FinanceLeaseLiabilityNoncurrent", "CapitalLeaseObligations"]) or 0.0
         extracted = {
+            "entity_name": entity_name,
+            "shares_outstanding": latest_shares(),
             "total_revenue": latest_usd([
                 "RevenueFromContractWithCustomerExcludingAssessedTax",
                 "Revenues",
@@ -1263,6 +1284,177 @@ async def stock_chart(ticker: str, tf: str = Query("1Y", pattern="^(1D|5D|1M|6M|
     return {"ticker": sym, "tf": tf, "bars": bars}
 
 
+async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Fill missing quote, 52W range, profile, shares, and 36M avg price via Alpaca + Finnhub."""
+    q = dict(quote_data or {})
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    async def _fetch_alpaca_bundle() -> Dict[str, Any]:
+        if not ALPACA_API_KEY or not ALPACA_API_SECRET:
+            return {}
+        headers = {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_API_SECRET}
+        res: Dict[str, Any] = {}
+        try:
+            async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
+                snap_url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(sym)}/snapshot"
+                bars_url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(sym)}/bars"
+                reqs = [
+                    client.get(snap_url, params={"feed": "iex"}),
+                    client.get(bars_url, params={
+                        "timeframe": "1Month",
+                        "start": (now - datetime.timedelta(days=1100)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "limit": 40,
+                        "adjustment": "split",
+                        "feed": "iex",
+                    }),
+                ]
+                need_1y = (not q.get("bars")) or (q.get("fifty_two_week_low") is None)
+                if need_1y:
+                    reqs.append(client.get(bars_url, params={
+                        "timeframe": "1Day",
+                        "start": (now - datetime.timedelta(days=370)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "limit": 300,
+                        "adjustment": "split",
+                        "feed": "iex",
+                    }))
+                responses = await asyncio.gather(*reqs, return_exceptions=True)
+                if not isinstance(responses[0], Exception) and responses[0].status_code == 200:
+                    snap = responses[0].json() or {}
+                    daily = snap.get("dailyBar") or {}
+                    prev = snap.get("prevDailyBar") or {}
+                    latest = snap.get("latestTrade") or {}
+                    res["price"] = _safe_float(latest.get("p") or daily.get("c"))
+                    res["previous_close"] = _safe_float(prev.get("c"))
+                    res["open"] = _safe_float(daily.get("o"))
+                    res["day_low"] = _safe_float(daily.get("l"))
+                    res["day_high"] = _safe_float(daily.get("h"))
+                    res["volume"] = _safe_float(daily.get("v"))
+                if not isinstance(responses[1], Exception) and responses[1].status_code == 200:
+                    m_bars = responses[1].json().get("bars") or []
+                    closes = [_safe_float(b.get("c")) for b in m_bars if _safe_float(b.get("c"))]
+                    if closes:
+                        res["avg_price_36m"] = sum(closes) / len(closes)
+                if need_1y and len(responses) > 2 and not isinstance(responses[2], Exception) and responses[2].status_code == 200:
+                    d_bars = responses[2].json().get("bars") or []
+                    parsed = []
+                    for b in d_bars:
+                        c_val = _safe_float(b.get("c"))
+                        ts = str(b.get("t") or "")[:10]
+                        if c_val is not None and ts:
+                            parsed.append({
+                                "t": ts,
+                                "o": _safe_float(b.get("o")) or c_val,
+                                "h": _safe_float(b.get("h")) or c_val,
+                                "l": _safe_float(b.get("l")) or c_val,
+                                "c": c_val,
+                                "v": _safe_float(b.get("v")) or 0,
+                            })
+                    if parsed:
+                        res["bars"] = parsed
+        except Exception as exc:
+            logger.warning("Alpaca quote enrichment failed for %s: %s", sym, exc)
+        return res
+
+    async def _fetch_finnhub_bundle() -> Dict[str, Any]:
+        if not FINNHUB_API_KEY:
+            return {}
+        res: Dict[str, Any] = {}
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                reqs = [
+                    client.get("https://finnhub.io/api/v1/stock/profile2", params={"symbol": sym, "token": FINNHUB_API_KEY}),
+                    client.get("https://finnhub.io/api/v1/quote", params={"symbol": sym, "token": FINNHUB_API_KEY}),
+                    client.get("https://finnhub.io/api/v1/stock/metric", params={"symbol": sym, "metric": "all", "token": FINNHUB_API_KEY}),
+                ]
+                responses = await asyncio.gather(*reqs, return_exceptions=True)
+                if not isinstance(responses[0], Exception) and responses[0].status_code == 200:
+                    prof = responses[0].json() or {}
+                    if prof.get("name"):
+                        res["company_name"] = prof.get("name")
+                    if prof.get("exchange"):
+                        res["exchange"] = prof.get("exchange")
+                    if prof.get("finnhubIndustry"):
+                        res["industry"] = prof.get("finnhubIndustry")
+                        res["sector"] = prof.get("finnhubIndustry")
+                    mc_m = _safe_float(prof.get("marketCapitalization"))
+                    if mc_m and mc_m > 0:
+                        res["market_cap_pit"] = mc_m * 1_000_000.0
+                    sh_m = _safe_float(prof.get("shareOutstanding"))
+                    if sh_m and sh_m > 0:
+                        res["shares_outstanding"] = sh_m * 1_000_000.0
+                if not isinstance(responses[1], Exception) and responses[1].status_code == 200:
+                    fq = responses[1].json() or {}
+                    if _safe_float(fq.get("c")):
+                        res["price"] = _safe_float(fq.get("c"))
+                        res["previous_close"] = _safe_float(fq.get("pc"))
+                        res["open"] = _safe_float(fq.get("o"))
+                        res["day_low"] = _safe_float(fq.get("l"))
+                        res["day_high"] = _safe_float(fq.get("h"))
+                        res["day_change"] = _safe_float(fq.get("d"))
+                        res["change_1d_pct"] = _safe_float(fq.get("dp"))
+                if not isinstance(responses[2], Exception) and responses[2].status_code == 200:
+                    m = (responses[2].json() or {}).get("metric") or {}
+                    res["fifty_two_week_low"] = _safe_float(m.get("52WeekLow"))
+                    res["fifty_two_week_high"] = _safe_float(m.get("52WeekHigh"))
+                    res["dividend_ttm"] = _safe_float(m.get("dividendPerShareAnnual"))
+                    if not res.get("market_cap_pit") and _safe_float(m.get("marketCapitalization")):
+                        res["market_cap_pit"] = _safe_float(m.get("marketCapitalization")) * 1_000_000.0
+        except Exception as exc:
+            logger.warning("Finnhub quote enrichment failed for %s: %s", sym, exc)
+        return res
+
+    needs_enrichment = any(
+        q.get(k) is None for k in ("market_cap_36m", "market_cap_pit", "shares_outstanding", "open", "day_low", "fifty_two_week_low", "company_name")
+    ) or not q.get("bars")
+    if needs_enrichment:
+        alp, fin = await asyncio.gather(_fetch_alpaca_bundle(), _fetch_finnhub_bundle())
+        for src in (fin, alp):
+            for k, v in src.items():
+                if v is not None and (q.get(k) is None or (k == "bars" and not q.get("bars"))):
+                    q[k] = v
+
+    # Derive missing day/52W ranges from 1Y daily bars when present
+    bars = q.get("bars") or []
+    if bars:
+        last_b = bars[-1]
+        if q.get("price") is None:
+            q["price"] = _safe_float(last_b.get("c"))
+        if q.get("previous_close") is None and len(bars) >= 2:
+            q["previous_close"] = _safe_float(bars[-2].get("c"))
+        if q.get("open") is None:
+            q["open"] = _safe_float(last_b.get("o"))
+        if q.get("day_low") is None:
+            q["day_low"] = _safe_float(last_b.get("l"))
+        if q.get("day_high") is None:
+            q["day_high"] = _safe_float(last_b.get("h"))
+        if q.get("volume") is None:
+            q["volume"] = _safe_float(last_b.get("v"))
+        lows = [_safe_float(b.get("l")) for b in bars if _safe_float(b.get("l")) is not None]
+        highs = [_safe_float(b.get("h")) for b in bars if _safe_float(b.get("h")) is not None]
+        if q.get("fifty_two_week_low") is None and lows:
+            q["fifty_two_week_low"] = min(lows)
+        if q.get("fifty_two_week_high") is None and highs:
+            q["fifty_two_week_high"] = max(highs)
+
+    if q.get("day_change") is None and q.get("price") is not None and q.get("previous_close") is not None:
+        q["day_change"] = q["price"] - q["previous_close"]
+    if q.get("change_1d_pct") is None and q.get("day_change") is not None and q.get("previous_close"):
+        q["change_1d_pct"] = (q["day_change"] / q["previous_close"]) * 100.0
+
+    shares = q.get("shares_outstanding")
+    px = q.get("price")
+    if q.get("market_cap_pit") is None and shares and px:
+        q["market_cap_pit"] = shares * px
+    if q.get("market_cap_36m") is None:
+        avg_36 = q.get("avg_price_36m")
+        if shares and avg_36:
+            q["market_cap_36m"] = shares * avg_36
+        elif q.get("market_cap_pit"):
+            q["market_cap_36m"] = q["market_cap_pit"]
+
+    return q
+
+
 @app.get("/api/stock/{ticker}")
 async def audit_stock(ticker: str, refresh: bool = Query(False)):
     sym = ticker.strip().upper()
@@ -1282,15 +1474,17 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
         except TickerbotError:
             tb_row = {}
 
-    if not quote_cached:
+    if not quote_cached or quote_data.get("market_cap_36m") is None:
         need_fin = not audit_cached
-        quote_data = await asyncio.to_thread(_yf_fetch_quote_and_36m, sym, need_fin)
+        if not quote_cached:
+            quote_data = await asyncio.to_thread(_yf_fetch_quote_and_36m, sym, need_fin)
+        quote_data = await _enrich_quote_with_official_apis(sym, quote_data)
         if quote_data.get("price") is not None or quote_data.get("bars"):
             save_cached_quote(sym, quote_data)
 
     if not audit_cached:
         if not tb_row and not quote_data.get("company_name") and quote_data.get("price") is None:
-            raise HTTPException(status_code=404, detail=f"Ticker {sym} not found on Tickerbot or Yahoo Finance")
+            raise HTTPException(status_code=404, detail=f"Ticker {sym} not found on Tickerbot, Alpaca, Finnhub, or Yahoo Finance")
 
         holdings = None
         asset_type = tb_row.get("asset_type") or quote_data.get("asset_type") or "CS"
@@ -1318,10 +1512,12 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
             est_interest = non_op * 4
 
         cik = tb_row.get("cik") or await tb.resolve_cik_for_ticker(sym)
-        # Whitepaper Hidden Interest Income Rule + ASC 842 Operating Lease Check via SEC EDGAR XBRL
+        # Whitepaper Hidden Interest Income Rule + ASC 842 Operating Lease Check + Official Shares via SEC EDGAR XBRL
         need_xbrl_interest = (est_interest is None or est_interest == 0.0) and ((cash_and_mkt or 0) > 50_000_000)
+        need_xbrl_shares = (quote_data.get("shares_outstanding") is None or quote_data.get("market_cap_36m") is None)
         operating_leases_excluded = 0.0
-        if total_revenue is None or total_debt is None or cash_and_mkt is None or need_xbrl_interest:
+        sec_data: Dict[str, Any] = {}
+        if total_revenue is None or total_debt is None or cash_and_mkt is None or need_xbrl_interest or need_xbrl_shares:
             sec_data = await tb.fetch_sec_xbrl_fallback(cik)
             if total_revenue is None:
                 total_revenue = sec_data.get("total_revenue")
@@ -1334,11 +1530,24 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
                 cash_and_mkt = (sec_data.get("cash") or 0.0) + (sec_data.get("short_term_investments") or 0.0)
             if (est_interest is None or est_interest == 0.0) and sec_data.get("interest_income") is not None:
                 est_interest = sec_data.get("interest_income")
+            if quote_data.get("shares_outstanding") is None and sec_data.get("shares_outstanding"):
+                quote_data["shares_outstanding"] = sec_data["shares_outstanding"]
+                px = quote_data.get("price")
+                if quote_data.get("market_cap_pit") is None and px:
+                    quote_data["market_cap_pit"] = sec_data["shares_outstanding"] * px
+                if quote_data.get("market_cap_36m") is None:
+                    avg_36 = quote_data.get("avg_price_36m") or px
+                    if avg_36:
+                        quote_data["market_cap_36m"] = sec_data["shares_outstanding"] * avg_36
+                save_cached_quote(sym, quote_data)
 
         if est_interest is None:
             est_interest = 0.0
 
-        company_name = tb_row.get("name") or quote_data.get("company_name") or sym
+        sec_entity = sec_data.get("entity_name")
+        if sec_entity and sec_entity.isupper():
+            sec_entity = sec_entity.title()
+        company_name = tb_row.get("name") or quote_data.get("company_name") or sec_entity or sym
         sector_val = tb_row.get("sector") or quote_data.get("sector")
         industry_val = tb_row.get("industry") or tb_row.get("sic_description") or quote_data.get("industry")
         desc_val = tb_row.get("description") or quote_data.get("description")
@@ -1381,7 +1590,7 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
             "total_debt": total_debt,
             "operating_leases_excluded": operating_leases_excluded,
             "cash_and_marketable": cash_and_mkt,
-            "shares_outstanding": tb_row.get("shares_outstanding") or tb_row.get("weighted_shares_outstanding") or quote_data.get("shares_outstanding"),
+            "shares_outstanding": tb_row.get("shares_outstanding") or tb_row.get("weighted_shares_outstanding") or quote_data.get("shares_outstanding") or sec_data.get("shares_outstanding"),
             "dividend_ttm": tb_row.get("dividend_ttm") or quote_data.get("dividend_ttm"),
             "sipri_match": tier3_data["sipri_match"],
             "kinetic_dod_usd": tier3_data["kinetic_dod_usd"],
@@ -1399,9 +1608,15 @@ async def audit_stock(ticker: str, refresh: bool = Query(False)):
         }
         save_cached_audit(sym, audit_data)
 
-    # Merge live 60s quote + quarterly audit
-    mkt_cap_pit = quote_data.get("market_cap_pit") or tb_row.get("market_cap")
-    mkt_cap_36m = quote_data.get("market_cap_36m") or mkt_cap_pit
+    # Merge live 60s quote + quarterly audit (with SEC shares fallback if market cap still missing)
+    shares_fallback = quote_data.get("shares_outstanding") or audit_data.get("shares_outstanding")
+    if not shares_fallback and quote_data.get("market_cap_36m") is None and audit_data.get("cik"):
+        sec_sh = (await tb.fetch_sec_xbrl_fallback(audit_data.get("cik"))).get("shares_outstanding")
+        if sec_sh:
+            shares_fallback = sec_sh
+    mkt_cap_pit = quote_data.get("market_cap_pit") or tb_row.get("market_cap") or (shares_fallback * quote_data["price"] if shares_fallback and quote_data.get("price") else None)
+    avg_px_36 = quote_data.get("avg_price_36m") or quote_data.get("price")
+    mkt_cap_36m = quote_data.get("market_cap_36m") or (shares_fallback * avg_px_36 if shares_fallback and avg_px_36 else mkt_cap_pit)
 
     return {
         **audit_data,
@@ -4136,7 +4351,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
                     <section onDoubleClick={() => setExpandedTile('entities')} title="Double-click to expand full entity list" className="card-sapphire-grad tile-hover rounded-2xl p-5 space-y-3 cursor-zoom-in">
                       <div className="flex items-center justify-between pb-2.5 border-b border-blue-400/20">
-                        <h4 className="font-luxury text-lg font-bold text-[#F7F2E2] flex items-center gap-2"><UiIcon name={activeStock.etfHoldings ? 'layers' : 'building'} className="w-4 h-4 text-blue-300" /><span>{activeStock.etfHoldings ? 'ETF Constituents' : 'Entities &amp; Subsidiaries'}</span></h4>
+                        <h4 className="font-luxury text-lg font-bold text-[#F7F2E2] flex items-center gap-2"><UiIcon name={activeStock.etfHoldings ? 'layers' : 'building'} className="w-4 h-4 text-blue-300" /><span>{activeStock.etfHoldings ? 'ETF Constituents' : 'Entities & Subsidiaries'}</span></h4>
                         <span className="text-xs font-tabular font-semibold px-2.5 py-0.5 rounded bg-[#080C12] border border-blue-400/35 text-blue-200">{activeStock.etfHoldings ? `Top ${activeStock.etfHoldings.length}` : activeStock.assetType}</span>
                       </div>
                       <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
