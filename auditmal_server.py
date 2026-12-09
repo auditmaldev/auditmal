@@ -2331,6 +2331,44 @@ HTML_PAGE = """<!DOCTYPE html>
       border-color: rgba(212, 175, 55, 0.55);
       background-color: rgba(16, 185, 129, 0.14);
     }
+    @keyframes auditSpin { to { transform: rotate(360deg); } }
+    @keyframes progressSweep {
+      0% { transform: translateX(-100%); }
+      50% { transform: translateX(65%); }
+      100% { transform: translateX(220%); }
+    }
+    @keyframes shimmerWave {
+      0% { background-position: -200% 0; }
+      100% { background-position: 200% 0; }
+    }
+    .top-progress-track {
+      position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 9999;
+      background: rgba(16, 185, 129, 0.14); overflow: hidden; pointer-events: none;
+    }
+    .top-progress-bar {
+      height: 100%; width: 42%;
+      background: linear-gradient(90deg, transparent 0%, #10B981 30%, #F3DC8B 70%, #D4AF37 100%);
+      box-shadow: 0 0 12px rgba(212, 175, 55, 0.75);
+      animation: progressSweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    .audit-spinner {
+      width: 40px; height: 40px; border-radius: 9999px;
+      border: 3px solid rgba(16, 185, 129, 0.2);
+      border-top-color: #D4AF37; border-right-color: #10B981;
+      animation: auditSpin 0.85s linear infinite;
+      box-shadow: 0 0 18px rgba(212, 175, 55, 0.25);
+    }
+    .audit-spinner-sm {
+      width: 16px; height: 16px; border-radius: 9999px; flex-shrink: 0;
+      border: 2px solid rgba(16, 185, 129, 0.22);
+      border-top-color: #F3DC8B; border-right-color: #10B981;
+      animation: auditSpin 0.8s linear infinite;
+    }
+    .shimmer-line {
+      background: linear-gradient(90deg, rgba(16, 185, 129, 0.08) 25%, rgba(212, 175, 55, 0.2) 50%, rgba(16, 185, 129, 0.08) 75%);
+      background-size: 200% 100%;
+      animation: shimmerWave 1.6s ease-in-out infinite;
+    }
     ::-webkit-scrollbar { width: 8px; height: 8px; }
     ::-webkit-scrollbar-track { background: #080B09; }
     ::-webkit-scrollbar-thumb { background: #1E3126; border-radius: 999px; }
@@ -3363,6 +3401,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const [discoveryRows, setDiscoveryRows] = useState([]);
       const [searchResults, setSearchResults] = useState([]);
       const [isLoading, setIsLoading] = useState(false);
+      const [chartLoading, setChartLoading] = useState(false);
       const [backendStatus, setBackendStatus] = useState(null);
       const [apiError, setApiError] = useState(null);
       const [analystReviewsCache, setAnalystReviewsCache] = useState({});
@@ -3590,6 +3629,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
       const handleTimeframeChange = async (tf) => {
         setTimeframe(tf);
+        setChartLoading(true);
         try {
           const r = await fetchWithTimeout(`${API_BASE_URL}/api/stock/${encodeURIComponent(selectedTicker)}/chart?tf=${tf}`);
           if (r.ok) {
@@ -3597,6 +3637,9 @@ HTML_PAGE = """<!DOCTYPE html>
             if (Array.isArray(j.bars)) setChartBars(j.bars);
           }
         } catch (_) {}
+        finally {
+          setChartLoading(false);
+        }
       };
 
       useEffect(() => {
@@ -3773,6 +3816,11 @@ HTML_PAGE = """<!DOCTYPE html>
             <div className="relative z-50 bg-[#0F1612] border-b border-[#D4AF37]/35 px-4 py-2 text-[11px] flex justify-between items-center gap-3 text-[#E9CE73]">
               <span><strong className="text-[#D4AF37] uppercase tracking-wider mr-1.5">Informational &amp; Fiqh Research Only:</strong> All compliance scores, financial ratios, and market data are for educational and religious screening research only — not financial, investment, legal, or tax advice.</span>
               <button onClick={dismissDisclaimer} className="px-2 py-0.5 rounded hover:bg-[#D4AF37]/15 text-[#D4AF37] font-bold transition-colors" aria-label="Dismiss disclaimer">✕</button>
+            </div>
+          )}
+          {(isLoading || chartLoading || approvedLoading) && (
+            <div className="top-progress-track" role="progressbar" aria-label="Loading live market and compliance data">
+              <div className="top-progress-bar" />
             </div>
           )}
           <header className="sticky top-0 z-40 backdrop-blur-xl bg-[#080B09]/88 border-b border-[#D4AF37]/20">
@@ -4132,7 +4180,7 @@ HTML_PAGE = """<!DOCTYPE html>
                   <button onClick={() => setActiveView('home')} className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#0F1612] border border-emerald-900/70 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"><UiIcon name="arrow-left" className="w-3.5 h-3.5 text-[#D4AF37]" /> Back to Overview</button>
                   <div className="flex items-center gap-2 text-[11px] font-tabular">
                     <span className="px-2.5 py-1 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-emerald-200/70">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
-                    <button onClick={() => handleSelectTicker(selectedTicker, true)} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className="w-3.5 h-3.5" /> Re-Audit</button>
+                    <button onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors disabled:opacity-65" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} /> {isLoading ? 'Auditing...' : 'Re-Audit'}</button>
                   </div>
                 </div>
 
@@ -4141,7 +4189,14 @@ HTML_PAGE = """<!DOCTYPE html>
                   {/* COL 1: Compliance Verdict + Tathir Purification */}
                   <div className="lg:col-span-4 xl:col-span-3 flex flex-col gap-5">
                     <div className="verdict-rim tile-hover">
-                      <div className="verdict-inner p-6 space-y-5">
+                      <div className="verdict-inner relative p-6 space-y-5">
+                        {isLoading && (
+                          <div className="absolute inset-0 z-20 rounded-[15px] bg-[#080B09]/82 backdrop-blur-[3px] flex flex-col items-center justify-center gap-3 p-6 text-center anim-fade">
+                            <div className="audit-spinner" />
+                            <div className="font-luxury text-lg font-bold text-[#F3DC8B]">Auditing {selectedTicker}...</div>
+                            <div className="text-[11px] font-tabular text-emerald-200/75 tracking-wider uppercase">SEC EDGAR • Alpaca • Tier 1–3</div>
+                          </div>
+                        )}
                         <div className="flex items-start justify-between gap-2">
                           <div>
                             <div className="text-[10px] font-tabular uppercase tracking-[0.22em] text-[#D4AF37] flex items-center gap-1.5">
@@ -4279,7 +4334,15 @@ HTML_PAGE = """<!DOCTYPE html>
                           ))}
                         </div>
                       </div>
-                      <TradingViewOHLCVChart bars={chartBars.length ? chartBars : (activeStock.historicalBars || [])} timeframe={timeframe} ticker={activeStock.ticker} />
+                      <div className="relative">
+                        {(isLoading || chartLoading) && (
+                          <div className="absolute inset-0 z-20 rounded-xl bg-[#07110E]/78 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2.5 anim-fade">
+                            <div className="audit-spinner" />
+                            <div className="text-xs font-tabular font-semibold text-[#F3DC8B] tracking-wider uppercase">{isLoading ? `Loading ${selectedTicker} market data...` : `Loading ${timeframe} OHLCV bars...`}</div>
+                          </div>
+                        )}
+                        <TradingViewOHLCVChart bars={chartBars.length ? chartBars : (activeStock.historicalBars || [])} timeframe={timeframe} ticker={activeStock.ticker} />
+                      </div>
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-teal-800/50 font-tabular items-stretch">
                         <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5 tile-hover"><span className="text-xs font-sans text-teal-200/75 block">Prev / Open</span><strong className="text-sm text-white mt-1 block">{activeStock.previousClose ? `$${activeStock.previousClose.toFixed(2)}` : 'N/A'} / {activeStock.open ? `$${activeStock.open.toFixed(2)}` : 'N/A'}</strong></div>
                         <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5 tile-hover"><span className="text-xs font-sans text-teal-200/75 block">Day Range</span><strong className="text-sm text-white mt-1 block">{activeStock.dayLow && activeStock.dayHigh ? `$${activeStock.dayLow.toFixed(2)}–$${activeStock.dayHigh.toFixed(2)}` : 'N/A'}</strong></div>
@@ -4299,7 +4362,19 @@ HTML_PAGE = """<!DOCTYPE html>
                             </div>
                             <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/15 text-[#F3DC8B] border border-[#D4AF37]/40">{currentReview.provider}</span>
                           </div>
-                          <p className="text-sm text-slate-100/90 leading-relaxed bg-[#080C12]/75 p-4 rounded-xl border border-blue-900/45">{currentReview.summaryText}</p>
+                          {(isLoading || !analystReviewsCache[cacheKey]) ? (
+                            <div className="bg-[#080C12]/75 p-4 rounded-xl border border-blue-900/45 space-y-2.5">
+                              <div className="flex items-center gap-2.5 text-xs font-tabular text-[#F3DC8B]">
+                                <span className="audit-spinner-sm" />
+                                <span>{currentReview.summaryText}</span>
+                              </div>
+                              <div className="shimmer-line h-3 rounded-md w-11/12" />
+                              <div className="shimmer-line h-3 rounded-md w-4/5" />
+                              <div className="shimmer-line h-3 rounded-md w-2/3" />
+                            </div>
+                          ) : (
+                            <p className="text-sm text-slate-100/90 leading-relaxed bg-[#080C12]/75 p-4 rounded-xl border border-blue-900/45">{currentReview.summaryText}</p>
+                          )}
                         </div>
                         <div className="flex items-center justify-between pt-2.5 border-t border-blue-400/20 text-xs">
                           <span className="text-blue-200/70">Double-click for tier verdicts</span>
@@ -4413,7 +4488,18 @@ HTML_PAGE = """<!DOCTYPE html>
 
                         <div ref={newsReelRef} className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
                           {newsLoading ? (
-                            <div className="py-6 text-center text-sm text-emerald-100/75">Loading live headlines for {activeStock.ticker}...</div>
+                            <div className="py-4 space-y-2.5">
+                              <div className="flex items-center justify-center gap-2 text-xs font-tabular text-[#F3DC8B]">
+                                <span className="audit-spinner-sm" />
+                                <span>Loading live headlines for {activeStock.ticker}...</span>
+                              </div>
+                              {[0, 1, 2].map((i) => (
+                                <div key={i} className="p-3 rounded-xl bg-[#090D0B]/90 border border-emerald-900/50 space-y-2">
+                                  <div className="shimmer-line h-2.5 rounded w-1/3" />
+                                  <div className="shimmer-line h-3 rounded w-11/12" />
+                                </div>
+                              ))}
+                            </div>
                           ) : (() => {
                             const filtered = newsFilter === 'all' ? newsItems : newsItems.filter((n) => n.kind === newsFilter);
                             if (!filtered.length) {
