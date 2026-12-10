@@ -5100,8 +5100,6 @@ HTML_PAGE = """<!DOCTYPE html>
         setReportNote('');
         setReportModalOpen(true);
       }, []);
-      const [askOpen, setAskOpen] = useState(false);
-      const [askTicker, setAskTicker] = useState('');
       const [askMessages, setAskMessages] = useState([]);
       const [askInput, setAskInput] = useState('');
       const [askBusy, setAskBusy] = useState(false);
@@ -5117,20 +5115,18 @@ HTML_PAGE = """<!DOCTYPE html>
           }
         } catch (_) {}
       }, []);
-      const openAskDrawer = useCallback(() => {
-        if (selectedTicker !== askTicker) {
-          setAskTicker(selectedTicker);
-          setAskMessages([]);
-          setAskError(null);
-        }
-        setAskOpen(true);
-        refreshAskQuota();
-      }, [selectedTicker, askTicker, refreshAskQuota]);
       useEffect(() => {
-        if (askOpen && askEndRef.current) {
-          askEndRef.current.scrollIntoView({ behavior: 'smooth' });
+        if (activeView !== 'detail') return;
+        setAskMessages([]);
+        setAskError(null);
+        setAskInput('');
+        refreshAskQuota();
+      }, [activeView, selectedTicker, refreshAskQuota]);
+      useEffect(() => {
+        if (askMessages.length > 0 && askEndRef.current) {
+          askEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
-      }, [askMessages, askBusy, askOpen]);
+      }, [askMessages, askBusy]);
       const sendAskQuestion = async (overrideText) => {
         const qText = (typeof overrideText === 'string' ? overrideText : askInput).trim();
         if (!qText || askBusy) return;
@@ -5340,18 +5336,25 @@ HTML_PAGE = """<!DOCTYPE html>
       }, [activeView, newsAutoScroll, newsHoverPaused, newsLoading, newsItems.length, newsFilter]);
 
       useEffect(() => {
-        if (activeView !== 'detail' || !activeStock?.ticker) return;
+        const sym = (selectedTicker || activeStock?.ticker || '').trim().toUpperCase();
+        if (activeView !== 'detail' || !sym) return;
         let cancelled = false;
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        setNewsItems([]);
         setNewsLoading(true);
         setNewsFilter('all');
+        if (newsListRef.current) newsListRef.current.scrollTop = 0;
+        const matchedStock = auditedStocksMap[sym] || (activeStock?.ticker === sym ? activeStock : null);
         const q = new URLSearchParams({
-          name: activeStock.name || '',
-          cik: activeStock.cik || '',
+          name: matchedStock?.name || '',
+          cik: matchedStock?.cik || '',
         });
-        fetch(`/api/stock/${encodeURIComponent(activeStock.ticker)}/news?${q.toString()}`)
+        fetch(`/api/stock/${encodeURIComponent(sym)}/news?${q.toString()}`, ctrl ? { signal: ctrl.signal } : undefined)
           .then((r) => (r.ok ? r.json() : { items: [] }))
           .then((d) => {
-            if (!cancelled) setNewsItems(Array.isArray(d.items) ? d.items : []);
+            if (!cancelled && (!d.ticker || d.ticker.toUpperCase() === sym)) {
+              setNewsItems(Array.isArray(d.items) ? d.items : []);
+            }
           })
           .catch(() => {
             if (!cancelled) setNewsItems([]);
@@ -5359,8 +5362,11 @@ HTML_PAGE = """<!DOCTYPE html>
           .finally(() => {
             if (!cancelled) setNewsLoading(false);
           });
-        return () => { cancelled = true; };
-      }, [activeView, activeStock?.ticker, activeStock?.name, activeStock?.cik]);
+        return () => {
+          cancelled = true;
+          if (ctrl) ctrl.abort();
+        };
+      }, [activeView, selectedTicker, auditedStocksMap[selectedTicker]?.name, auditedStocksMap[selectedTicker]?.cik]);
 
       useEffect(() => {
         if (cmdPaletteOpen) {
@@ -6376,120 +6382,6 @@ HTML_PAGE = """<!DOCTYPE html>
             </div>
           )}
 
-          {askOpen && (
-            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-end" onClick={() => setAskOpen(false)}>
-              <div className="anim-fade w-full max-w-lg h-full bg-[#0B110E] border-l border-[#D4AF37]/45 shadow-2xl flex flex-col" onClick={(e) => e.stopPropagation()}>
-                <div className="px-6 py-5 border-b border-emerald-900/60 flex items-start justify-between gap-3 shrink-0">
-                  <div>
-                    <div className="flex items-center gap-2 text-[10px] font-tabular uppercase tracking-[0.18em] text-[#E9CE73]">
-                      <span>✦ Ask AuditMAL Analyst</span>
-                      <span className="px-2 py-0.5 rounded-full bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-[#F3DC8B]">PRO PREVIEW</span>
-                    </div>
-                    <h2 className="font-luxury text-2xl font-bold text-[#F7F2E2] mt-1">
-                      {activeStock.ticker} <span className="text-sm font-sans font-normal text-emerald-200/65">({policyMode} Mode)</span>
-                    </h2>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className={`font-tabular text-[11px] px-2.5 py-1 rounded-full border ${askQuota.remaining > 0 ? 'bg-[#064E3B]/50 border-[#10B981]/40 text-emerald-200' : 'bg-amber-950/60 border-[#D4AF37]/50 text-[#F3DC8B]'}`}>
-                      {askQuota.remaining}/{askQuota.limit} Free Today
-                    </span>
-                    <button type="button" onClick={() => setAskOpen(false)} className="px-3 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold text-xs">✕</button>
-                  </div>
-                </div>
-
-                <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4 text-sm">
-                  {askMessages.length === 0 && (
-                    <div className="space-y-4">
-                      <div className="p-4 rounded-2xl bg-[#0F1612] border border-emerald-900/60 text-xs text-emerald-100/80 leading-relaxed">
-                        Ask anything about <strong className="text-white">{activeStock.name || activeStock.ticker}</strong>. Answers are grounded directly in this stock&apos;s live SEC EDGAR XBRL ratios, OpenFEC/LDA receipts, and Whitepaper v2.0.
-                      </div>
-                      <div className="space-y-2">
-                        <div className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/55">Suggested Questions</div>
-                        {[
-                          `Why did ${activeStock.ticker} get this ${policyMode} verdict?`,
-                          `Explain ${activeStock.ticker}'s debt, cash & ASC 842 lease ratios.`,
-                          `How much Tathir do I owe on $1,000 of ${activeStock.ticker} dividends?`,
-                          `What is ${activeStock.ticker}'s Tier 3 defense, PAC & Rule 3.1c status?`,
-                        ].map((promptTxt) => (
-                          <button
-                            key={promptTxt}
-                            type="button"
-                            disabled={askBusy || askQuota.remaining <= 0}
-                            onClick={() => sendAskQuestion(promptTxt)}
-                            className="w-full text-left px-4 py-3 rounded-xl bg-[#080B09] hover:bg-[#064E3B]/35 border border-emerald-900/70 hover:border-[#D4AF37]/50 text-xs text-emerald-100 transition-colors disabled:opacity-50"
-                          >
-                            {promptTxt}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {askMessages.map((msg, idx) => (
-                    <div key={idx} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
-                      <div className={`max-w-[88%] rounded-2xl px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap ${msg.role === 'user' ? 'bg-[#064E3B] text-white border border-[#10B981]/40' : 'bg-[#0F1612] text-emerald-50 border border-emerald-900/70'}`}>
-                        {msg.text}
-                      </div>
-                      {msg.provider && (
-                        <span className="font-tabular text-[9px] text-emerald-200/45 mt-1 px-1">Grounded via {msg.provider}</span>
-                      )}
-                    </div>
-                  ))}
-
-                  {askBusy && (
-                    <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-[#0F1612] border border-emerald-900/70 text-xs text-[#E9CE73]">
-                      <span className="w-2 h-2 rounded-full bg-[#D4AF37] animate-pulse" />
-                      Analyzing {activeStock.ticker} audit receipts...
-                    </div>
-                  )}
-
-                  {askError && (
-                    <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/45 rounded-xl px-4 py-3">
-                      {askError}
-                    </div>
-                  )}
-
-                  {askQuota.remaining <= 0 && (
-                    <div className="obsidian-card-gold rounded-2xl p-4 space-y-2 text-xs">
-                      <div className="font-tabular text-[10px] uppercase tracking-wider text-[#F3DC8B]">AuditMAL Pro • Coming Soon</div>
-                      <p className="text-emerald-100/85 leading-relaxed">
-                        You&apos;ve used all {askQuota.limit} free Ask AuditMAL questions for today. <strong className="text-white">AuditMAL Pro</strong> will unlock unlimited stock analyst chat, portfolio-wide Tathir Q&amp;A, and downloadable PDF audit reports.
-                      </p>
-                    </div>
-                  )}
-                  <div ref={askEndRef} />
-                </div>
-
-                <form
-                  onSubmit={(e) => { e.preventDefault(); sendAskQuestion(); }}
-                  className="p-4 border-t border-emerald-900/60 bg-[#080B09] space-y-2.5 shrink-0"
-                >
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={askInput}
-                      onChange={(e) => setAskInput(e.target.value)}
-                      disabled={askBusy || askQuota.remaining <= 0}
-                      maxLength={500}
-                      placeholder={askQuota.remaining <= 0 ? 'Daily free limit reached (resets 00:00 UTC)' : `Ask about ${activeStock.ticker}'s ratios, PACs, or Tathir...`}
-                      className="flex-1 px-4 py-3 rounded-xl border border-emerald-900/80 bg-[#0F1612] text-sm text-white placeholder-emerald-100/40 focus:outline-none focus:border-[#D4AF37] disabled:opacity-50"
-                    />
-                    <button
-                      type="submit"
-                      disabled={askBusy || askQuota.remaining <= 0 || askInput.trim().length < 2}
-                      className="px-5 py-3 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] text-sm font-bold transition-all disabled:opacity-50 shrink-0"
-                    >
-                      Ask →
-                    </button>
-                  </div>
-                  <div className="text-[10px] text-emerald-200/45 text-center">
-                    Grounded in live SEC/FEC/SIPRI receipts &amp; Whitepaper v2.0. Informational only — not financial advice or a fatwa.
-                  </div>
-                </form>
-              </div>
-            </div>
-          )}
-
           {onboardingOpen && (
             <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setOnboardingOpen(false)}>
               <div className="anim-fade w-full max-w-2xl bg-[#0B110E] border border-[#D4AF37]/45 rounded-3xl shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
@@ -6783,15 +6675,8 @@ HTML_PAGE = """<!DOCTYPE html>
             ) : (
               <div className="space-y-5 anim-fade">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <button onClick={goHome} className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#0F1612] border border-emerald-900/70 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"><UiIcon name="arrow-left" className="w-3.5 h-3.5 text-[#D4AF37]" /> Back to Overview</button>
-                  <div className="flex flex-wrap items-center gap-2 text-xs font-tabular">
-                    <span className="px-2.5 py-1.5 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-emerald-200/70">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
-                    <button onClick={openAskDrawer} className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 border border-[#D4AF37]/60 text-white font-semibold shadow-sm transition-all" title="Ask AuditMAL grounded questions about this stock"><span>✦</span> Ask AuditMAL</button>
-                    <button onClick={() => toggleWatchlist(activeStock, activeEval)} className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border font-semibold transition-colors ${isWatched(activeStock.ticker) ? 'bg-[#D4AF37]/20 border-[#D4AF37]/75 text-[#F3DC8B]' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title={isWatched(activeStock.ticker) ? 'Remove from Watchlist' : 'Star to add to Watchlist'}><svg className="w-3.5 h-3.5 text-[#D4AF37]" fill={isWatched(activeStock.ticker) ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg> {isWatched(activeStock.ticker) ? 'Watching' : 'Watch'}</button>
-                    <button onClick={handleCopyShareLink} className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border font-semibold transition-colors ${copiedLink ? 'bg-[#064E3B]/75 border-[#10B981]/60 text-emerald-200' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title="Copy shareable link to this stock"><UiIcon name={copiedLink ? 'check' : 'external-link'} className="w-3.5 h-3.5 text-[#D4AF37]" /> {copiedLink ? 'Link Copied' : 'Share Link'}</button>
-                    <button onClick={openReportModal} className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0F1612] hover:bg-amber-950/50 border border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100/85 hover:text-[#F3DC8B] font-semibold transition-colors" title="Flag a ratio, receipt, or verdict issue">⚑ Flag Data</button>
-                    <button onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors disabled:opacity-65" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} /> {isLoading ? 'Auditing...' : 'Re-Audit'}</button>
-                  </div>
+                  <button onClick={goHome} className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0F1612] border border-emerald-900/70 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"><UiIcon name="arrow-left" className="w-3.5 h-3.5 text-[#D4AF37]" /> Back to Overview</button>
+                  <span className="px-3 py-1.5 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-xs font-tabular text-emerald-200/75">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
                 </div>
 
                 {/* 3-Column Institutional Terminal Layout (3 / 6 / 3 on xl+) */}
@@ -6815,9 +6700,14 @@ HTML_PAGE = """<!DOCTYPE html>
                             </div>
                             <h3 className="font-luxury text-2xl font-bold text-white leading-tight mt-0.5">{activeStock.ticker} <span className="text-emerald-200/50 text-base font-sans font-normal">({policyMode})</span></h3>
                           </div>
-                          <span className={`px-3 py-1 rounded-full text-[10px] font-tabular font-bold tracking-wider uppercase shrink-0 ${statusBadgeClasses(activeEval.overallStatus)}`}>
-                            {activeEval.overallStatus === 'NON_COMPLIANT' ? '✕' : activeEval.overallStatus === 'DOUBTFUL_AUDIT_REQUIRED' ? '!' : '✓'} {activeEval.overallStatus.replace(/_/g, ' ')}
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className={`px-3 py-1 rounded-full text-[10px] font-tabular font-bold tracking-wider uppercase ${statusBadgeClasses(activeEval.overallStatus)}`}>
+                              {activeEval.overallStatus === 'NON_COMPLIANT' ? '✕' : activeEval.overallStatus === 'DOUBTFUL_AUDIT_REQUIRED' ? '!' : '✓'} {activeEval.overallStatus.replace(/_/g, ' ')}
+                            </span>
+                            <button type="button" onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="p-1.5 rounded-lg bg-[#080B09]/80 hover:bg-[#064E3B]/60 border border-[#D4AF37]/35 text-[#E9CE73] transition-colors disabled:opacity-50" title="Bypass cache and re-run live audit" aria-label="Re-audit stock">
+                              <UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                            </button>
+                          </div>
                         </div>
                         <RadialComplianceGauge score={activeEval.totalScore} status={activeEval.overallStatus} />
                         <div className="grid grid-cols-3 gap-2 text-center font-tabular">
@@ -6923,10 +6813,18 @@ HTML_PAGE = """<!DOCTYPE html>
                         <div className="flex items-start gap-3.5 min-w-0">
                           <TickerEmblem ticker={activeStock.ticker} size={48} />
                           <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2" onDoubleClick={(e) => e.stopPropagation()}>
                               <span className="font-tabular px-2.5 py-0.5 rounded-md bg-gradient-to-r from-[#064E3B] to-[#0F766E] border border-teal-400/45 text-white text-sm font-bold">{activeStock.ticker}</span>
                               <span className="text-xs font-tabular text-teal-200/80">{activeStock.exchange}</span>
                               {activeStock.assetType === 'ETF' && <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/45">ETF</span>}
+                              <button type="button" onClick={() => toggleWatchlist(activeStock, activeEval)} className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors ${isWatched(activeStock.ticker) ? 'bg-[#D4AF37]/20 border-[#D4AF37]/75 text-[#F3DC8B]' : 'bg-[#081210]/85 hover:bg-[#064E3B]/55 border-teal-800/70 hover:border-[#D4AF37]/50 text-teal-100'}`} title={isWatched(activeStock.ticker) ? 'Remove from Watchlist' : 'Add to Watchlist'}>
+                                <svg className="w-3 h-3 text-[#D4AF37]" fill={isWatched(activeStock.ticker) ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg>
+                                <span>{isWatched(activeStock.ticker) ? 'Watching' : 'Watch'}</span>
+                              </button>
+                              <button type="button" onClick={handleCopyShareLink} className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors ${copiedLink ? 'bg-[#064E3B]/75 border-[#10B981]/60 text-emerald-200' : 'bg-[#081210]/85 hover:bg-[#064E3B]/55 border-teal-800/70 hover:border-[#D4AF37]/50 text-teal-100'}`} title="Copy shareable link">
+                                <UiIcon name={copiedLink ? 'check' : 'external-link'} className="w-3 h-3 text-[#D4AF37]" />
+                                <span>{copiedLink ? 'Copied' : 'Share'}</span>
+                              </button>
                             </div>
                             <h2 className="font-luxury text-3xl font-bold text-[#F7F2E2] mt-1.5 leading-tight">{activeStock.name}</h2>
                             <p className="text-sm text-teal-100/80 mt-1 flex items-center gap-1.5"><UiIcon name={sectorIconName(activeStock.sector, activeStock.assetType)} className="w-4 h-4 text-[#F3DC8B]" /><span>{activeStock.sector}</span></p>
@@ -6963,14 +6861,21 @@ HTML_PAGE = """<!DOCTYPE html>
                       </div>
                     </section>
 
-                    <section onDoubleClick={() => setExpandedTile('brief')} title="Double-click to expand full Analyst Brief & citations" className="card-sapphire-grad tile-hover flex-1 rounded-2xl p-5 flex flex-col justify-between space-y-4 cursor-zoom-in">
-                        <div className="space-y-3">
-                          <div className="flex items-center justify-between gap-2 pb-3 border-b border-blue-400/20">
+                    <section onDoubleClick={() => setExpandedTile('brief')} title="Double-click header to expand full Analyst Brief & citations" className="card-sapphire-grad tile-hover flex-1 rounded-2xl p-5 flex flex-col justify-between space-y-4">
+                        <div className="space-y-3.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-blue-400/20 cursor-zoom-in">
                             <div className="flex items-center gap-2.5">
                               <div className="p-2 rounded-xl bg-blue-500/15 border border-blue-400/35"><UiIcon name="sparkles" className="w-5 h-5 text-blue-300" /></div>
-                              <h3 className="font-luxury text-xl font-bold text-[#F7F2E2]">Analyst Brief</h3>
+                              <div>
+                                <h3 className="font-luxury text-xl font-bold text-[#F7F2E2] leading-tight">Analyst Brief &amp; Ask AuditMAL</h3>
+                              </div>
                             </div>
-                            <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/15 text-[#F3DC8B] border border-[#D4AF37]/40">{currentReview.provider}</span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[11px] font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/15 text-[#F3DC8B] border border-[#D4AF37]/40">{currentReview.provider}</span>
+                              <span className={`text-[11px] font-tabular px-2.5 py-0.5 rounded-full border ${askQuota.remaining > 0 ? 'bg-[#064E3B]/60 border-[#10B981]/40 text-emerald-200' : 'bg-amber-950/60 border-[#D4AF37]/50 text-[#F3DC8B]'}`}>
+                                {askQuota.remaining}/{askQuota.limit} Free • PRO PREVIEW
+                              </span>
+                            </div>
                           </div>
                           {(isLoading || !analystReviewsCache[cacheKey]) ? (
                             <div className="bg-[#080C12]/75 p-4 rounded-xl border border-blue-900/45 space-y-2.5">
@@ -6985,10 +6890,83 @@ HTML_PAGE = """<!DOCTYPE html>
                           ) : (
                             <p className="text-sm text-slate-100/90 leading-relaxed bg-[#080C12]/75 p-4 rounded-xl border border-blue-900/45">{currentReview.summaryText}</p>
                           )}
+
+                          {/* Merged Ask AuditMAL Interactive Analyst */}
+                          <div className="space-y-2.5 pt-1" onDoubleClick={(e) => e.stopPropagation()}>
+                            {askMessages.length === 0 ? (
+                              <div className="flex flex-wrap gap-1.5">
+                                {[
+                                  { label: `Why this ${policyMode} verdict?`, q: `Why did ${activeStock.ticker} get this ${policyMode} verdict?` },
+                                  { label: 'Debt & ASC 842?', q: `Explain ${activeStock.ticker}'s debt, total assets, cash & ASC 842 lease ratios.` },
+                                  { label: '$1k Tathir math?', q: `How much Tathir do I owe on $1,000 of ${activeStock.ticker} dividends?` },
+                                  { label: 'Tier 3 & Rule 3.1c?', q: `What is ${activeStock.ticker}'s Tier 3 defense, PAC & Rule 3.1c status?` },
+                                ].map((chip) => (
+                                  <button
+                                    key={chip.label}
+                                    type="button"
+                                    disabled={askBusy || askQuota.remaining <= 0}
+                                    onClick={() => sendAskQuestion(chip.q)}
+                                    className="px-3 py-1.5 rounded-lg bg-[#080C12]/90 hover:bg-[#064E3B]/45 border border-blue-400/25 hover:border-[#D4AF37]/50 text-xs text-slate-200 hover:text-white transition-colors disabled:opacity-50"
+                                  >
+                                    ✦ {chip.label}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="max-h-56 overflow-y-auto space-y-2.5 pr-1">
+                                {askMessages.map((msg, idx) => (
+                                  <div key={idx} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                                    <div className={`max-w-[90%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${msg.role === 'user' ? 'bg-[#064E3B] text-white border border-[#10B981]/40' : 'bg-[#080C12]/90 text-slate-100 border border-blue-900/55'}`}>
+                                      {msg.text}
+                                    </div>
+                                  </div>
+                                ))}
+                                {askBusy && (
+                                  <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#080C12]/90 border border-blue-900/55 text-xs text-[#E9CE73]">
+                                    <span className="w-2 h-2 rounded-full bg-[#D4AF37] animate-pulse" />
+                                    Analyzing {activeStock.ticker} receipts...
+                                  </div>
+                                )}
+                                <div ref={askEndRef} />
+                              </div>
+                            )}
+
+                            {askError && (
+                              <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/45 rounded-xl px-3.5 py-2">
+                                {askError}
+                              </div>
+                            )}
+
+                            {askQuota.remaining <= 0 && (
+                              <div className="rounded-xl p-3 bg-[#0B110E]/90 border border-[#D4AF37]/45 text-xs text-emerald-100/85">
+                                <span className="font-tabular text-[10px] uppercase tracking-wider text-[#F3DC8B] mr-2">AuditMAL Pro</span>
+                                Daily free limit reached ({askQuota.limit}/{askQuota.limit}). Pro unlocks unlimited stock Q&amp;A &amp; PDF audit exports.
+                              </div>
+                            )}
+
+                            <form onSubmit={(e) => { e.preventDefault(); sendAskQuestion(); }} className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={askInput}
+                                onChange={(e) => setAskInput(e.target.value)}
+                                disabled={askBusy || askQuota.remaining <= 0}
+                                maxLength={500}
+                                placeholder={askQuota.remaining <= 0 ? 'Daily free limit reached (resets 00:00 UTC)' : `Ask AuditMAL about ${activeStock.ticker}'s ratios, PACs, or Tathir...`}
+                                className="flex-1 px-3.5 py-2.5 rounded-xl border border-blue-400/25 bg-[#080C12]/90 text-xs text-white placeholder-slate-400/70 focus:outline-none focus:border-[#D4AF37] disabled:opacity-50"
+                              />
+                              <button
+                                type="submit"
+                                disabled={askBusy || askQuota.remaining <= 0 || askInput.trim().length < 2}
+                                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] text-xs font-bold transition-all disabled:opacity-50 shrink-0"
+                              >
+                                Ask →
+                              </button>
+                            </form>
+                          </div>
                         </div>
                         <div className="flex items-center justify-between pt-2.5 border-t border-blue-400/20 text-xs">
-                          <span className="text-blue-200/70">Double-click for tier verdicts</span>
-                          <a href={safeHttpUrl(activeStock.filingUrl)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 font-tabular text-sm font-semibold text-[#F3DC8B] hover:text-white hover:underline"><span>SEC EDGAR</span><UiIcon name="external-link" className="w-4 h-4" /></a>
+                          <span className="text-blue-200/65">Grounded in SEC/FEC/SIPRI • Not financial advice or a fatwa</span>
+                          <a href={safeHttpUrl(activeStock.filingUrl)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 font-tabular text-sm font-semibold text-[#F3DC8B] hover:text-white hover:underline shrink-0"><span>SEC EDGAR</span><UiIcon name="external-link" className="w-4 h-4" /></a>
                         </div>
                       </section>
                   </div>
@@ -6996,9 +6974,12 @@ HTML_PAGE = """<!DOCTYPE html>
                   {/* COL 3: Compliance Ledger + Entity / ETF Look-Through + Hover-Expanding Live News Reel */}
                   <div className="lg:col-span-12 xl:col-span-3 flex flex-col gap-5">
                     <section onDoubleClick={() => setExpandedTile('ledger')} title="Double-click to expand all Three-Tier XBRL details" className="obsidian-card tile-hover rounded-2xl p-5 space-y-4 cursor-zoom-in">
-                      <div className="flex items-center justify-between pb-3 border-b border-emerald-800/55">
+                      <div className="flex items-center justify-between gap-2 pb-3 border-b border-emerald-800/55">
                         <h3 className="font-luxury text-xl font-bold text-[#F7F2E2]">Compliance Ledger</h3>
-                        <span className="text-xs font-tabular font-semibold text-[#F3DC8B] uppercase tracking-wider">AAOIFI 21</span>
+                        <div className="flex items-center gap-2" onDoubleClick={(e) => e.stopPropagation()}>
+                          <button type="button" onClick={openReportModal} className="px-2.5 py-1 rounded-lg bg-[#080B09]/80 hover:bg-amber-950/60 border border-emerald-800/70 hover:border-[#D4AF37]/50 text-[11px] font-tabular font-semibold text-emerald-100/80 hover:text-[#F3DC8B] transition-colors" title="Flag a ratio, receipt, or verdict issue">⚑ Flag</button>
+                          <span className="text-xs font-tabular font-semibold text-[#F3DC8B] uppercase tracking-wider">AAOIFI 21</span>
+                        </div>
                       </div>
 
                       <div className="rounded-xl bg-[#0A100D] border border-emerald-900/60 hover:border-[#D4AF37]/40 transition-colors overflow-hidden">
@@ -7065,15 +7046,15 @@ HTML_PAGE = """<!DOCTYPE html>
                       </div>
                     </section>
 
-                    <section onDoubleClick={() => setExpandedTile('entities')} title="Double-click to expand full entity list" className="card-sapphire-grad tile-hover rounded-2xl p-5 space-y-3 cursor-zoom-in">
-                      <div className="flex items-center justify-between pb-2.5 border-b border-blue-400/20">
-                        <h4 className="font-luxury text-lg font-bold text-[#F7F2E2] flex items-center gap-2"><UiIcon name={activeStock.etfHoldings ? 'layers' : 'building'} className="w-4 h-4 text-blue-300" /><span>{activeStock.etfHoldings ? 'ETF Constituents' : 'Entities & Subsidiaries'}</span></h4>
-                        <span className="text-xs font-tabular font-semibold px-2.5 py-0.5 rounded bg-[#080C12] border border-blue-400/35 text-blue-200">{activeStock.etfHoldings ? `Top ${activeStock.etfHoldings.length}` : activeStock.assetType}</span>
+                    <section onDoubleClick={() => setExpandedTile('entities')} title="Double-click to expand full entity list" className="bg-gradient-to-br from-[#064E3B]/45 via-[#0B1712] to-[#080B09] border border-[#10B981]/35 tile-hover rounded-2xl p-5 space-y-3 cursor-zoom-in">
+                      <div className="flex items-center justify-between pb-2.5 border-b border-emerald-500/25">
+                        <h4 className="font-luxury text-lg font-bold text-[#F7F2E2] flex items-center gap-2"><UiIcon name={activeStock.etfHoldings ? 'layers' : 'building'} className="w-4 h-4 text-emerald-300" /><span>{activeStock.etfHoldings ? 'ETF Constituents' : 'Entities & Subsidiaries'}</span></h4>
+                        <span className="text-xs font-tabular font-semibold px-2.5 py-0.5 rounded bg-[#08120D] border border-emerald-500/35 text-emerald-200">{activeStock.etfHoldings ? `Top ${activeStock.etfHoldings.length}` : activeStock.assetType}</span>
                       </div>
                       <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
                         {activeStock.tier3.subsidiaries.map((sub, idx) => (
-                          <div key={idx} className="p-3 rounded-xl bg-[#080C12]/85 border border-blue-900/45 flex items-center justify-between gap-2">
-                            <div className="min-w-0 font-medium text-sm text-slate-100 truncate">{sub.name}</div>
+                          <div key={idx} className="p-3 rounded-xl bg-[#08120D]/85 border border-emerald-900/60 flex items-center justify-between gap-2">
+                            <div className="min-w-0 font-medium text-sm text-emerald-50 truncate">{sub.name}</div>
                             <span className={`font-tabular text-xs font-semibold px-2.5 py-0.5 rounded-full shrink-0 ${sub.status === 'FLAGGED' ? 'bg-red-950/75 text-red-300 border border-red-500/45' : sub.status === 'LOOK_THROUGH' ? 'bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40' : 'bg-[#064E3B]/65 text-emerald-200 border border-[#10B981]/35'}`}>{sub.jurisdiction}</span>
                           </div>
                         ))}
@@ -7685,13 +7666,16 @@ async def _fetch_google_news_rss(ticker: str, company_name: str) -> List[Dict[st
     return items
 
 
-async def _fetch_finnhub_company_news(ticker: str) -> List[Dict[str, Any]]:
+async def _fetch_finnhub_company_news(ticker: str, company_name: str = "") -> List[Dict[str, Any]]:
     if not FINNHUB_API_KEY:
         return []
     today = datetime.date.today()
     from_dt = (today - datetime.timedelta(days=21)).isoformat()
     url = "https://finnhub.io/api/v1/company-news"
     items: List[Dict[str, Any]] = []
+    clean_name = re.sub(r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|Co\.?|Holdings|Group|Class [A-Z]|Incorporated)\b", "", company_name or "", flags=re.I).strip(" ,.-/")
+    name_tokens = [w.lower() for w in re.split(r"\s+", clean_name) if len(w) >= 3]
+    sym_pat = re.compile(rf"\b{re.escape(ticker)}\b", re.I)
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.get(url, params={"symbol": ticker, "from": from_dt, "to": today.isoformat(), "token": FINNHUB_API_KEY})
@@ -7700,10 +7684,18 @@ async def _fetch_finnhub_company_news(ticker: str) -> List[Dict[str, Any]]:
             rows = resp.json() or []
         for r in rows:
             headline = str(r.get("headline") or "").strip()
+            summary = str(r.get("summary") or "").strip()
             link = str(r.get("url") or "").strip()
             source = str(r.get("source") or "Finnhub").strip()
             ts = float(r.get("datetime") or 0.0)
             if not headline or not link:
+                continue
+            # Filter out unrelated sector roundups loosely tagged by Finnhub
+            blob = f"{headline} {summary}"
+            blob_low = blob.lower()
+            matches_sym = bool(sym_pat.search(blob))
+            matches_name = bool(name_tokens and any(tok in blob_low for tok in name_tokens[:2]))
+            if not (matches_sym or matches_name):
                 continue
             pub_label = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%b %d") if ts > 0 else "Recent"
             items.append({
@@ -7821,7 +7813,7 @@ async def get_stock_news(
 
     async def _get_news_provider() -> tuple[List[Dict[str, Any]], str]:
         if FINNHUB_API_KEY:
-            rows = await _fetch_finnhub_company_news(sym)
+            rows = await _fetch_finnhub_company_news(sym, name)
             if rows:
                 return rows, "Finnhub Company News API"
         if MARKETAUX_API_KEY:
