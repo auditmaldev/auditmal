@@ -290,8 +290,23 @@ def main() -> int:
             "Commodity view includes commodity_meta and Futures Contracts Are Prohibited notice",
             isinstance(gc_json.get("commodity_meta"), dict)
             and gc_json["commodity_meta"].get("underlying_halal") is True
-            and "Futures Contracts Are Prohibited" in html,
+            and gc_json["commodity_meta"].get("unit") == "troy oz"
+            and "Futures Contracts Are Prohibited" in html
+            and "Troy Oz" in html,
             f"meta={gc_json.get('commodity_meta')}",
+        )
+        import asyncio as _asyncio
+        gold_spot = _asyncio.run(
+            auditmal_server._build_commodity_spot_meta(
+                auditmal_server.COMMODITY_CATALOG["GC=F"], 2700.0, "COMEX", True, True, "SGOL"
+            )
+        )
+        check(
+            "Gold spot meta computes per-oz, per-gram, per-kg, and 85g Zakat Nisab",
+            gold_spot["spot_price"] == 2700.0
+            and abs(gold_spot["price_per_gram"] - 86.81) < 0.05
+            and abs(gold_spot["nisab_usd"] - 7378.60) < 1.0,
+            f"gold_spot={gold_spot}",
         )
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db

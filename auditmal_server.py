@@ -121,23 +121,23 @@ def _validate_ticker(raw: str) -> str:
 
 
 COMMODITY_CATALOG: Dict[str, Dict[str, Any]] = {
-    "GC=F": {"name": "Gold Futures", "exchange": "COMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": True, "alternatives": "SGOL, PHYS, GLDM (100% allocated physical gold)", "keywords": ["gold", "bullion", "xau", "precious metal", "commodity"]},
-    "SI=F": {"name": "Silver Futures", "exchange": "COMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": True, "alternatives": "PSLV, SIVR (100% allocated physical silver)", "keywords": ["silver", "xag", "precious metal", "commodity"]},
-    "PL=F": {"name": "Platinum Futures", "exchange": "NYMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": False, "alternatives": "PPLT (physical platinum bullion)", "keywords": ["platinum", "xpt", "precious metal", "commodity"]},
-    "PA=F": {"name": "Palladium Futures", "exchange": "NYMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": False, "alternatives": "PALL (physical palladium bullion)", "keywords": ["palladium", "xpd", "precious metal", "commodity"]},
-    "HG=F": {"name": "Copper Futures", "exchange": "COMEX", "industry": "Industrial Metals", "underlying_halal": True, "ribawi": False, "alternatives": "Physical copper or Shariah-screened copper miners", "keywords": ["copper", "metal", "commodity"]},
-    "CL=F": {"name": "WTI Crude Oil Futures", "exchange": "NYMEX", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical oil or Shariah-screened energy equities", "keywords": ["oil", "crude", "wti", "petroleum", "energy", "commodity"]},
-    "BZ=F": {"name": "Brent Crude Oil Futures", "exchange": "ICE", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical oil or Shariah-screened energy equities", "keywords": ["brent", "oil", "crude", "energy", "commodity"]},
-    "NG=F": {"name": "Natural Gas Futures", "exchange": "NYMEX", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Shariah-screened natural gas producers", "keywords": ["natural gas", "gas", "natgas", "energy", "commodity"]},
-    "ZC=F": {"name": "Corn Futures", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical grain or Salam contracts", "keywords": ["corn", "grain", "agriculture", "commodity"]},
-    "ZW=F": {"name": "Wheat Futures", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical grain or Salam contracts", "keywords": ["wheat", "grain", "agriculture", "commodity"]},
-    "ZS=F": {"name": "Soybean Futures", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical soybeans or Salam contracts", "keywords": ["soybean", "soy", "grain", "agriculture", "commodity"]},
-    "KC=F": {"name": "Coffee Futures", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical coffee", "keywords": ["coffee", "agriculture", "commodity"]},
-    "SB=F": {"name": "Sugar #11 Futures", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical sugar", "keywords": ["sugar", "agriculture", "commodity"]},
-    "CC=F": {"name": "Cocoa Futures", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical cocoa", "keywords": ["cocoa", "agriculture", "commodity"]},
-    "CT=F": {"name": "Cotton Futures", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical cotton", "keywords": ["cotton", "agriculture", "commodity"]},
-    "LE=F": {"name": "Live Cattle Futures", "exchange": "CME", "industry": "Livestock Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical livestock", "keywords": ["cattle", "livestock", "commodity"]},
-    "HE=F": {"name": "Lean Hogs Futures", "exchange": "CME", "industry": "Livestock Commodities", "underlying_halal": False, "ribawi": False, "alternatives": "None — underlying swine/pork is strictly prohibited (Haram)", "keywords": ["hogs", "pork", "swine", "livestock", "commodity"]},
+    "GC=F": {"name": "Gold Futures", "metal_label": "Gold", "unit": "troy oz", "oanda_spot": "OANDA:XAU_USD", "spot_label": "XAU/USD", "nisab_grams": 85, "exchange": "COMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": True, "alternatives": "SGOL, PHYS, GLDM (100% allocated physical gold)", "keywords": ["gold", "bullion", "xau", "precious metal", "commodity"]},
+    "SI=F": {"name": "Silver Futures", "metal_label": "Silver", "unit": "troy oz", "oanda_spot": "OANDA:XAG_USD", "spot_label": "XAG/USD", "nisab_grams": 595, "exchange": "COMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": True, "alternatives": "PSLV, SIVR (100% allocated physical silver)", "keywords": ["silver", "xag", "precious metal", "commodity"]},
+    "PL=F": {"name": "Platinum Futures", "metal_label": "Platinum", "unit": "troy oz", "oanda_spot": "OANDA:XPT_USD", "spot_label": "XPT/USD", "exchange": "NYMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": False, "alternatives": "PPLT (physical platinum bullion)", "keywords": ["platinum", "xpt", "precious metal", "commodity"]},
+    "PA=F": {"name": "Palladium Futures", "metal_label": "Palladium", "unit": "troy oz", "oanda_spot": "OANDA:XPD_USD", "spot_label": "XPD/USD", "exchange": "NYMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": False, "alternatives": "PALL (physical palladium bullion)", "keywords": ["palladium", "xpd", "precious metal", "commodity"]},
+    "HG=F": {"name": "Copper Futures", "unit": "lb", "exchange": "COMEX", "industry": "Industrial Metals", "underlying_halal": True, "ribawi": False, "alternatives": "Physical copper or Shariah-screened copper miners", "keywords": ["copper", "metal", "commodity"]},
+    "CL=F": {"name": "WTI Crude Oil Futures", "unit": "barrel", "exchange": "NYMEX", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical oil or Shariah-screened energy equities", "keywords": ["oil", "crude", "wti", "petroleum", "energy", "commodity"]},
+    "BZ=F": {"name": "Brent Crude Oil Futures", "unit": "barrel", "exchange": "ICE", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical oil or Shariah-screened energy equities", "keywords": ["brent", "oil", "crude", "energy", "commodity"]},
+    "NG=F": {"name": "Natural Gas Futures", "unit": "MMBtu", "exchange": "NYMEX", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Shariah-screened natural gas producers", "keywords": ["natural gas", "gas", "natgas", "energy", "commodity"]},
+    "ZC=F": {"name": "Corn Futures", "unit": "bushel", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical grain or Salam contracts", "keywords": ["corn", "grain", "agriculture", "commodity"]},
+    "ZW=F": {"name": "Wheat Futures", "unit": "bushel", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical grain or Salam contracts", "keywords": ["wheat", "grain", "agriculture", "commodity"]},
+    "ZS=F": {"name": "Soybean Futures", "unit": "bushel", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical soybeans or Salam contracts", "keywords": ["soybean", "soy", "grain", "agriculture", "commodity"]},
+    "KC=F": {"name": "Coffee Futures", "unit": "lb", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical coffee", "keywords": ["coffee", "agriculture", "commodity"]},
+    "SB=F": {"name": "Sugar #11 Futures", "unit": "lb", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical sugar", "keywords": ["sugar", "agriculture", "commodity"]},
+    "CC=F": {"name": "Cocoa Futures", "unit": "metric ton", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical cocoa", "keywords": ["cocoa", "agriculture", "commodity"]},
+    "CT=F": {"name": "Cotton Futures", "unit": "lb", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical cotton", "keywords": ["cotton", "agriculture", "commodity"]},
+    "LE=F": {"name": "Live Cattle Futures", "unit": "lb", "exchange": "CME", "industry": "Livestock Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical livestock", "keywords": ["cattle", "livestock", "commodity"]},
+    "HE=F": {"name": "Lean Hogs Futures", "unit": "lb", "exchange": "CME", "industry": "Livestock Commodities", "underlying_halal": False, "ribawi": False, "alternatives": "None — underlying swine/pork is strictly prohibited (Haram)", "keywords": ["hogs", "pork", "swine", "livestock", "commodity"]},
 }
 
 
@@ -166,6 +166,64 @@ def _search_commodities(query: str, limit: int = 8) -> List[Dict[str, Any]]:
             if len(hits) >= limit:
                 break
     return hits
+
+
+async def _build_commodity_spot_meta(
+    meta: Dict[str, Any],
+    benchmark_price: Optional[float],
+    exchange: str,
+    underlying_halal: bool,
+    is_ribawi: bool,
+    alternatives: str,
+) -> Dict[str, Any]:
+    """Build commodity metadata including live spot price per troy ounce (XAU/USD, XAG/USD, etc.),
+    per-gram (24K), per-kilogram, and Zakat Nisab (85g Gold / 595g Silver)."""
+    unit = meta.get("unit")
+    metal_label = meta.get("metal_label")
+    oanda_sym = meta.get("oanda_spot")
+    spot_label = meta.get("spot_label")
+    nisab_grams = meta.get("nisab_grams")
+
+    spot_price = _safe_float(benchmark_price)
+    spot_source = f"{exchange} Benchmark"
+
+    if oanda_sym and FINNHUB_API_KEY:
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                r = await client.get(
+                    "https://finnhub.io/api/v1/quote",
+                    params={"symbol": oanda_sym, "token": FINNHUB_API_KEY},
+                )
+            if r.status_code == 200:
+                sp = _safe_float((r.json() or {}).get("c"))
+                if sp and sp > 0:
+                    spot_price = sp
+                    spot_source = f"Live Spot ({spot_label or oanda_sym})"
+        except Exception as exc:
+            logger.warning("Finnhub spot metal quote failed for %s: %s", oanda_sym, exc)
+
+    price_per_gram = None
+    price_per_kg = None
+    nisab_usd = None
+    if unit == "troy oz" and spot_price and spot_price > 0:
+        price_per_gram = round(spot_price / 31.1034768, 2)
+        price_per_kg = round(spot_price * 32.1507466, 2)
+        if nisab_grams:
+            nisab_usd = round((spot_price / 31.1034768) * float(nisab_grams), 2)
+
+    return {
+        "underlying_halal": underlying_halal,
+        "ribawi": is_ribawi,
+        "alternatives": alternatives,
+        "unit": unit,
+        "metal_label": metal_label,
+        "spot_price": round(spot_price, 2) if spot_price else None,
+        "spot_source": spot_source,
+        "price_per_gram": price_per_gram,
+        "price_per_kg": price_per_kg,
+        "nisab_grams": nisab_grams,
+        "nisab_usd": nisab_usd,
+    }
 
 
 _LOCAL_DEV_PORTS = (8000, 3000)
@@ -2959,11 +3017,7 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
             "lda_api_checked": False,
             "geopolitical_flag": None,
             "etf_holdings": None,
-            "commodity_meta": {
-                "underlying_halal": underlying_halal,
-                "ribawi": is_ribawi,
-                "alternatives": alts,
-            },
+            "commodity_meta": await _build_commodity_spot_meta(meta or {}, quote_data.get("price"), c_exch, underlying_halal, is_ribawi, alts),
             "quarter": _current_quarter_key(),
         }
         return {
@@ -7686,10 +7740,39 @@ HTML_PAGE = """<!DOCTYPE html>
                             </div>
                           </div>
                           <div className="text-right font-tabular">
-                            <div className="text-3xl sm:text-4xl font-bold text-[#F7F2E2] tracking-tight">{activeStock.price ? `$${activeStock.price.toFixed(2)}` : 'N/A'}</div>
+                            <div className="text-3xl sm:text-4xl font-bold text-[#F7F2E2] tracking-tight">
+                              {activeStock.price ? `$${activeStock.price.toFixed(2)}` : 'N/A'}
+                              {activeStock.commodityMeta?.unit && <span className="text-sm font-sans font-medium text-[#F3DC8B]/85 ml-1.5">/ {activeStock.commodityMeta.unit}</span>}
+                            </div>
                             <div className={`text-sm font-semibold mt-0.5 ${activeStock.change >= 0 ? 'text-emerald-300' : 'text-red-400'}`}>{activeStock.change >= 0 ? '+' : ''}{(activeStock.change || 0).toFixed(2)} ({activeStock.change >= 0 ? '+' : ''}{(activeStock.changePct || 0).toFixed(2)}%)</div>
                           </div>
                         </div>
+                        {activeStock.commodityMeta?.unit === 'troy oz' && activeStock.commodityMeta?.spot_price != null && (
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 p-3.5 rounded-xl bg-gradient-to-r from-[#1A1508]/90 via-[#12160D]/90 to-[#081210]/90 border border-[#D4AF37]/45 font-tabular">
+                            <div>
+                              <span className="text-[10px] font-sans uppercase tracking-wider text-[#F3DC8B]/85 block">{activeStock.commodityMeta.metal_label || 'Metal'} / Troy Oz</span>
+                              <strong className="text-base text-[#F7E7A9] mt-0.5 block">${Number(activeStock.commodityMeta.spot_price).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                              <span className="text-[10px] font-sans text-emerald-200/65">{activeStock.commodityMeta.spot_source || 'Per Troy Ounce'}</span>
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-sans uppercase tracking-wider text-teal-200/75 block">Per Gram (24K)</span>
+                              <strong className="text-base text-white mt-0.5 block">{activeStock.commodityMeta.price_per_gram != null ? `$${Number(activeStock.commodityMeta.price_per_gram).toFixed(2)}` : 'N/A'}</strong>
+                              <span className="text-[10px] font-sans text-emerald-200/60">1 oz = 31.1035g</span>
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-sans uppercase tracking-wider text-teal-200/75 block">Per Kilogram</span>
+                              <strong className="text-base text-white mt-0.5 block">{activeStock.commodityMeta.price_per_kg != null ? `$${Number(activeStock.commodityMeta.price_per_kg).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'N/A'}</strong>
+                              <span className="text-[10px] font-sans text-emerald-200/60">32.1507 troy oz</span>
+                            </div>
+                            {activeStock.commodityMeta.nisab_usd != null && (
+                              <div>
+                                <span className="text-[10px] font-sans uppercase tracking-wider text-emerald-300/85 block">Zakat Nisab ({activeStock.commodityMeta.nisab_grams}g)</span>
+                                <strong className="text-base text-emerald-200 mt-0.5 block">${Number(activeStock.commodityMeta.nisab_usd).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                                <span className="text-[10px] font-sans text-emerald-200/60">Spot equivalent</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
                         <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-teal-800/50">
                           <div className="flex flex-wrap gap-1.5">
                             {['1D', '5D', '1M', '6M', 'YTD', '1Y', '5Y'].map((tf) => (
