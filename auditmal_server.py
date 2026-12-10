@@ -1,29 +1,92 @@
 import asyncio
 import datetime
+import hashlib
+import hmac
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import sqlite3
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 import httpx
 import yfinance as yf
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
+
+try:
+    from argon2 import PasswordHasher as _Argon2PasswordHasher
+    from argon2.exceptions import InvalidHashError as _Argon2InvalidHashError
+    from argon2.exceptions import VerifyMismatchError as _Argon2VerifyMismatchError
+
+    _ARGON2_HASHER: Optional[_Argon2PasswordHasher] = _Argon2PasswordHasher(
+        time_cost=3,
+        memory_cost=65536,
+        parallelism=4,
+        hash_len=32,
+        salt_len=16,
+    )
+except ImportError:
+    _ARGON2_HASHER = None
+    _Argon2InvalidHashError = ValueError  # type: ignore[assignment,misc]
+    _Argon2VerifyMismatchError = ValueError  # type: ignore[assignment,misc]
 
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("auditmal")
+
+SESSION_IDLE_TTL_SEC = 24 * 3600
+SESSION_ABSOLUTE_TTL_SEC = 7 * 24 * 3600
+MAX_FAILED_LOGINS = 5
+LOCKOUT_DURATION_SEC = 15 * 60
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_IP_RATE_BUCKETS: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+
+SESSION_COOKIE_NAME = "auditmal_session"
+CSRF_COOKIE_NAME = "auditmal_csrf"
+COOKIE_SECURE_ENV = os.getenv("COOKIE_SECURE", "").strip().lower()
+_AUTH_PEPPER_VALUE = os.getenv("AUTH_PEPPER", "").strip() or secrets.token_hex(32)
+AUTH_PEPPER_BYTES = _AUTH_PEPPER_VALUE.encode("utf-8")
+
+_LOCAL_DEV_PORTS = (8000, 3000)
+_DEFAULT_ORIGINS = [
+    f"http://{host}:{port}"
+    for host in ("localhost", "127.0.0.1")
+    for port in _LOCAL_DEV_PORTS
+]
+_RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+_ENV_ORIGINS = [
+    o.strip().rstrip("/")
+    for o in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
+ALLOWED_ORIGINS: List[str] = list(
+    dict.fromkeys([*_ENV_ORIGINS, *([_RENDER_URL] if _RENDER_URL else []), *_DEFAULT_ORIGINS])
+)
+
+CSP_HEADER_VALUE = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://unpkg.com; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.tailwindcss.com; "
+    "font-src 'self' https://fonts.gstatic.com data:; "
+    "img-src 'self' data: https:; "
+    "connect-src 'self' https:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
 
 TICKERBOT_BASE_URL = os.getenv("TICKERBOT_BASE_URL", "https://api.tickerbot.io").rstrip("/")
 AI_PROVIDER = os.getenv("AI_PROVIDER", "auto").strip().lower()
@@ -85,17 +148,72 @@ def init_db() -> None:
 
 def init_user_db() -> None:
     with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                is_verified INTEGER NOT NULL DEFAULT 0,
+                totp_secret TEXT,
+                failed_login_count INTEGER NOT NULL DEFAULT 0,
+                locked_until REAL NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                ip_address TEXT,
+                user_agent TEXT
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)")
+
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='portfolio_holdings'"
+        ).fetchone()
+        if table_exists:
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(portfolio_holdings)").fetchall()
+            }
+            if "user_id" not in cols:
+                legacy_name = "portfolio_holdings_legacy"
+                legacy_exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (legacy_name,),
+                ).fetchone()
+                if legacy_exists:
+                    legacy_name = f"portfolio_holdings_legacy_{int(time.time())}"
+                conn.execute(f"ALTER TABLE portfolio_holdings RENAME TO {legacy_name}")
+                logger.info("Migrated legacy portfolio_holdings table to %s", legacy_name)
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS portfolio_holdings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ticker TEXT NOT NULL UNIQUE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                ticker TEXT NOT NULL,
                 shares REAL NOT NULL,
                 avg_cost REAL NOT NULL,
                 dividends_received REAL NOT NULL DEFAULT 0.0,
-                updated_at REAL NOT NULL
+                updated_at REAL NOT NULL,
+                UNIQUE(user_id, ticker)
             )
             """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_portfolio_user_id ON portfolio_holdings(user_id)"
         )
 
 
@@ -1201,10 +1319,464 @@ async def run_tier3_screen(sym: str, company_name: str, total_revenue: Optional[
 # FastAPI App & Routes
 # ---------------------------------------------------------------------------
 app = FastAPI(title="AuditMAL — Shariah & Ethical Equity Screener")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token"],
+)
 init_db()
 init_user_db()
 tb = TickerbotClient()
+
+
+class AuthCredentialsRequest(BaseModel):
+    email: str
+    password: str
+
+
+def _normalize_email(raw_email: str) -> str:
+    return unicodedata.normalize("NFKC", (raw_email or "")).strip().lower()
+
+
+def _normalize_password(raw_password: str) -> str:
+    return unicodedata.normalize("NFKC", raw_password or "")
+
+
+def _pepper_password(normalized_password: str) -> str:
+    return hmac.new(
+        AUTH_PEPPER_BYTES,
+        normalized_password.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _hash_password(raw_password: str) -> str:
+    peppered = _pepper_password(_normalize_password(raw_password))
+    if _ARGON2_HASHER is not None:
+        return _ARGON2_HASHER.hash(peppered)
+    salt = secrets.token_bytes(16)
+    if hasattr(hashlib, "scrypt"):
+        dk = hashlib.scrypt(peppered.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+        return f"scrypt${salt.hex()}${dk.hex()}"
+    dk = hashlib.pbkdf2_hmac("sha256", peppered.encode("utf-8"), salt, 600_000, dklen=32)
+    return f"pbkdf2_sha256$600000${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(stored_hash: str, raw_password: str) -> bool:
+    peppered = _pepper_password(_normalize_password(raw_password))
+    if stored_hash.startswith("$argon2") and _ARGON2_HASHER is not None:
+        try:
+            return bool(_ARGON2_HASHER.verify(stored_hash, peppered))
+        except (_Argon2VerifyMismatchError, _Argon2InvalidHashError):
+            return False
+    if stored_hash.startswith("scrypt$") and hasattr(hashlib, "scrypt"):
+        parts = stored_hash.split("$")
+        if len(parts) != 3:
+            return False
+        try:
+            salt = bytes.fromhex(parts[1])
+            expected = bytes.fromhex(parts[2])
+        except ValueError:
+            return False
+        actual = hashlib.scrypt(peppered.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+        return hmac.compare_digest(actual, expected)
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        parts = stored_hash.split("$")
+        if len(parts) != 4:
+            return False
+        try:
+            iters = int(parts[1])
+            salt = bytes.fromhex(parts[2])
+            expected = bytes.fromhex(parts[3])
+        except ValueError:
+            return False
+        actual = hashlib.pbkdf2_hmac("sha256", peppered.encode("utf-8"), salt, iters, dklen=32)
+        return hmac.compare_digest(actual, expected)
+    return False
+
+
+_DUMMY_PW_HASH = _hash_password(secrets.token_hex(16))
+
+
+def _hash_session_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _is_https_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if proto == "https":
+        return True
+    return request.url.scheme == "https"
+
+
+def _should_use_secure_cookie(request: Request) -> bool:
+    host = (request.url.hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "testserver"}:
+        return False
+    if COOKIE_SECURE_ENV in {"1", "true", "yes"}:
+        return True
+    if COOKIE_SECURE_ENV in {"0", "false", "no"}:
+        return False
+    return _is_https_request(request)
+
+
+def _check_ip_rate_limit(ip: str, bucket: str, limit: int, window_sec: int) -> Tuple[bool, int]:
+    now = time.time()
+    cutoff = now - window_sec
+    key = (ip, bucket)
+    hits = [ts for ts in _IP_RATE_BUCKETS[key] if ts > cutoff]
+    if len(hits) >= limit:
+        _IP_RATE_BUCKETS[key] = hits
+        retry_after = max(1, int(window_sec - (now - hits[0])))
+        return False, retry_after
+    hits.append(now)
+    _IP_RATE_BUCKETS[key] = hits
+    return True, 0
+
+
+def _origin_is_allowed(request: Request) -> bool:
+    request_origin = f"{request.url.scheme}://{request.url.netloc}".rstrip("/")
+    allowed = set(ALLOWED_ORIGINS)
+    allowed.add(request_origin)
+    host_hdr = request.headers.get("host", "").strip()
+    if host_hdr:
+        allowed.add(f"http://{host_hdr}")
+        allowed.add(f"https://{host_hdr}")
+    origin = request.headers.get("origin", "").strip().rstrip("/")
+    if origin:
+        return origin in allowed
+    referer = request.headers.get("referer", "").strip()
+    if referer:
+        parsed = urlparse(referer)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}".rstrip("/") in allowed
+        return False
+    return True
+
+
+def verify_csrf(request: Request) -> None:
+    if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+        return
+    if not _origin_is_allowed(request):
+        raise HTTPException(status_code=403, detail="Origin not permitted")
+    cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
+    header_token = request.headers.get("x-csrf-token", "")
+    if not cookie_token or not header_token or not hmac.compare_digest(cookie_token, header_token):
+        raise HTTPException(status_code=403, detail="Invalid or missing CSRF token")
+
+
+def _set_session_cookies(response: Response, request: Request, raw_session_token: str) -> str:
+    secure = _should_use_secure_cookie(request)
+    csrf_token = secrets.token_urlsafe(32)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=raw_session_token,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        path="/",
+        max_age=SESSION_ABSOLUTE_TTL_SEC,
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=csrf_token,
+        httponly=False,
+        secure=secure,
+        samesite="lax",
+        path="/",
+        max_age=SESSION_ABSOLUTE_TTL_SEC,
+    )
+    return csrf_token
+
+
+def _clear_session_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        secure=_should_use_secure_cookie(request),
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def _create_session(user_id: int, request: Request) -> str:
+    now = time.time()
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_session_token(raw_token)
+    ip = _get_client_ip(request)
+    ua = (request.headers.get("user-agent") or "")[:300]
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        conn.execute(
+            """
+            INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at, ip_address, user_agent)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (token_hash, user_id, now, now, now + SESSION_ABSOLUTE_TTL_SEC, ip, ua),
+        )
+    return raw_token
+
+
+def _resolve_user_from_request(request: Request) -> Optional[Dict[str, Any]]:
+    raw_token = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+    if not raw_token:
+        return None
+    token_hash = _hash_session_token(raw_token)
+    now = time.time()
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        row = conn.execute(
+            """
+            SELECT s.token_hash, s.user_id, s.last_seen_at, s.expires_at,
+                   u.email, u.is_verified, u.created_at
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+        if not row:
+            return None
+        _, user_id, last_seen_at, expires_at, email, is_verified, created_at = row
+        if now >= expires_at or (now - last_seen_at) >= SESSION_IDLE_TTL_SEC:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+            return None
+        if (now - last_seen_at) >= 60:
+            conn.execute(
+                "UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?",
+                (now, token_hash),
+            )
+    return {
+        "id": user_id,
+        "email": email,
+        "is_verified": bool(is_verified),
+        "created_at": created_at,
+    }
+
+
+def get_current_user(request: Request) -> Dict[str, Any]:
+    user = _resolve_user_from_request(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return user
+
+
+@app.middleware("http")
+async def security_and_rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    method = request.method.upper()
+    ip = _get_client_ip(request)
+
+    if method == "POST" and path == "/api/auth/login":
+        ok, retry_after = _check_ip_rate_limit(ip, "auth_login", limit=10, window_sec=60)
+        if not ok:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many login attempts. Please wait and try again."},
+                headers={"Retry-After": str(retry_after)},
+            )
+    elif method == "POST" and path == "/api/auth/signup":
+        ok, retry_after = _check_ip_rate_limit(ip, "auth_signup", limit=5, window_sec=300)
+        if not ok:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many signup attempts. Please try again later."},
+                headers={"Retry-After": str(retry_after)},
+            )
+    elif method == "POST" and path == "/api/review":
+        ok, retry_after = _check_ip_rate_limit(ip, "ai_review", limit=15, window_sec=60)
+        if not ok:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded for AI reviews. Please pause briefly."},
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    response = await call_next(request)
+
+    if method == "GET" and not request.cookies.get(CSRF_COOKIE_NAME):
+        response.set_cookie(
+            key=CSRF_COOKIE_NAME,
+            value=secrets.token_urlsafe(32),
+            httponly=False,
+            secure=_should_use_secure_cookie(request),
+            samesite="lax",
+            path="/",
+            max_age=SESSION_ABSOLUTE_TTL_SEC,
+        )
+
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Content-Security-Policy", CSP_HEADER_VALUE)
+    if _is_https_request(request):
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    return response
+
+
+@app.post("/api/auth/signup")
+async def auth_signup(
+    req: AuthCredentialsRequest,
+    request: Request,
+    response: Response,
+    _: None = Depends(verify_csrf),
+):
+    email = _normalize_email(req.email)
+    password = _normalize_password(req.password)
+    if not EMAIL_RE.match(email) or len(email) > 254:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    if len(password) < 12 or len(password) > 128:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must be between 12 and 128 characters.",
+        )
+
+    pw_hash = _hash_password(password)
+    now = time.time()
+    try:
+        with sqlite3.connect(USER_DB_PATH) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            cur = conn.execute(
+                """
+                INSERT INTO users (email, password_hash, is_verified, created_at)
+                VALUES (?, ?, 0, ?)
+                """,
+                (email, pw_hash, now),
+            )
+            user_id = cur.lastrowid
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="Unable to create account with that email. Try signing in instead.",
+        )
+
+    raw_token = _create_session(int(user_id), request)
+    _set_session_cookies(response, request, raw_token)
+    return {
+        "authenticated": True,
+        "user": {"id": int(user_id), "email": email, "is_verified": False},
+    }
+
+
+@app.post("/api/auth/login")
+async def auth_login(
+    req: AuthCredentialsRequest,
+    request: Request,
+    response: Response,
+    _: None = Depends(verify_csrf),
+):
+    email = _normalize_email(req.email)
+    password = _normalize_password(req.password)
+    generic_err = HTTPException(status_code=401, detail="Invalid email or password.")
+
+    if not email or not password or len(password) > 128:
+        _verify_password(_DUMMY_PW_HASH, password or "x")
+        raise generic_err
+
+    now = time.time()
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        row = conn.execute(
+            """
+            SELECT id, email, password_hash, is_verified, failed_login_count, locked_until
+            FROM users
+            WHERE email = ?
+            """,
+            (email,),
+        ).fetchone()
+
+        if not row:
+            _verify_password(_DUMMY_PW_HASH, password)
+            raise generic_err
+
+        user_id, stored_email, stored_hash, is_verified, failed_count, locked_until = row
+        if locked_until and now < locked_until:
+            remaining_min = max(1, int((locked_until - now + 59) // 60))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Account temporarily locked after repeated failed attempts. Try again in {remaining_min} min.",
+            )
+
+        if not _verify_password(stored_hash, password):
+            new_failed = (failed_count or 0) + 1
+            new_locked_until = (now + LOCKOUT_DURATION_SEC) if new_failed >= MAX_FAILED_LOGINS else 0.0
+            conn.execute(
+                "UPDATE users SET failed_login_count = ?, locked_until = ? WHERE id = ?",
+                (new_failed, new_locked_until, user_id),
+            )
+            conn.commit()
+            raise generic_err
+
+        conn.execute(
+            "UPDATE users SET failed_login_count = 0, locked_until = 0 WHERE id = ?",
+            (user_id,),
+        )
+        old_cookie = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+        if old_cookie:
+            conn.execute(
+                "DELETE FROM sessions WHERE token_hash = ?",
+                (_hash_session_token(old_cookie),),
+            )
+
+    raw_token = _create_session(int(user_id), request)
+    _set_session_cookies(response, request, raw_token)
+    return {
+        "authenticated": True,
+        "user": {"id": int(user_id), "email": stored_email, "is_verified": bool(is_verified)},
+    }
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(
+    request: Request,
+    response: Response,
+    _: None = Depends(verify_csrf),
+):
+    raw_token = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+    if raw_token:
+        with sqlite3.connect(USER_DB_PATH) as conn:
+            conn.execute(
+                "DELETE FROM sessions WHERE token_hash = ?",
+                (_hash_session_token(raw_token),),
+            )
+    _clear_session_cookie(response, request)
+    return {"authenticated": False, "ok": True}
+
+
+@app.post("/api/auth/logout-all")
+async def auth_logout_all(
+    request: Request,
+    response: Response,
+    user: Dict[str, Any] = Depends(get_current_user),
+    _: None = Depends(verify_csrf),
+):
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+    _clear_session_cookie(response, request)
+    return {"authenticated": False, "ok": True}
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    user = _resolve_user_from_request(request)
+    if not user:
+        return {"authenticated": False, "user": None}
+    return {"authenticated": True, "user": user}
 
 
 @app.on_event("startup")
@@ -2111,10 +2683,12 @@ def _evaluate_holding_snapshot(stock: Dict[str, Any], policy_mode: str = "STRICT
     }
 
 
-async def _build_portfolio_summary() -> Dict[str, Any]:
+async def _build_portfolio_summary(user_id: int) -> Dict[str, Any]:
     with sqlite3.connect(USER_DB_PATH) as conn:
         rows = conn.execute(
-            "SELECT ticker, shares, avg_cost, dividends_received, updated_at FROM portfolio_holdings ORDER BY ticker ASC"
+            "SELECT ticker, shares, avg_cost, dividends_received, updated_at "
+            "FROM portfolio_holdings WHERE user_id = ? ORDER BY ticker ASC",
+            (user_id,),
         ).fetchall()
 
     holdings_out: List[Dict[str, Any]] = []
@@ -2190,12 +2764,16 @@ async def _build_portfolio_summary() -> Dict[str, Any]:
 
 
 @app.get("/api/portfolio")
-async def get_portfolio():
-    return await _build_portfolio_summary()
+async def get_portfolio(user: Dict[str, Any] = Depends(get_current_user)):
+    return await _build_portfolio_summary(user["id"])
 
 
 @app.post("/api/portfolio/holdings")
-async def upsert_portfolio_holding(req: HoldingUpsertRequest):
+async def upsert_portfolio_holding(
+    req: HoldingUpsertRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+    _: None = Depends(verify_csrf),
+):
     sym = req.ticker.strip().upper()
     if not sym:
         raise HTTPException(status_code=400, detail="Ticker symbol is required")
@@ -2203,27 +2781,35 @@ async def upsert_portfolio_holding(req: HoldingUpsertRequest):
         raise HTTPException(status_code=400, detail="Shares must be > 0 and cost/dividends >= 0")
 
     with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.execute(
             """
-            INSERT INTO portfolio_holdings (ticker, shares, avg_cost, dividends_received, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(ticker) DO UPDATE SET
+            INSERT INTO portfolio_holdings (user_id, ticker, shares, avg_cost, dividends_received, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, ticker) DO UPDATE SET
                 shares = excluded.shares,
                 avg_cost = excluded.avg_cost,
                 dividends_received = excluded.dividends_received,
                 updated_at = excluded.updated_at
             """,
-            (sym, req.shares, req.avg_cost, req.dividends_received, time.time()),
+            (user["id"], sym, req.shares, req.avg_cost, req.dividends_received, time.time()),
         )
-    return await _build_portfolio_summary()
+    return await _build_portfolio_summary(user["id"])
 
 
 @app.delete("/api/portfolio/holdings/{ticker}")
-async def delete_portfolio_holding(ticker: str):
+async def delete_portfolio_holding(
+    ticker: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+    _: None = Depends(verify_csrf),
+):
     sym = ticker.strip().upper()
     with sqlite3.connect(USER_DB_PATH) as conn:
-        conn.execute("DELETE FROM portfolio_holdings WHERE ticker = ?", (sym,))
-    return await _build_portfolio_summary()
+        conn.execute(
+            "DELETE FROM portfolio_holdings WHERE user_id = ? AND ticker = ?",
+            (user["id"], sym),
+        )
+    return await _build_portfolio_summary(user["id"])
 
 
 APPROVED_CANDIDATES_STRICT = ["HIMS", "AMD", "SMCI", "ACLS", "TSM", "ENPH", "SNPS", "CDNS"]
@@ -2452,11 +3038,36 @@ HTML_PAGE = """<!DOCTYPE html>
     const API_BASE_URL = window.location.origin;
     const PREFERRED_SHARE_REGEX = /(\\.PR|-P|\\^|p[A-Z]$)/;
 
+    function getCookieValue(name) {
+      const prefix = `${name}=`;
+      const parts = (document.cookie || '').split(';');
+      for (const part of parts) {
+        const trimmed = part.trim();
+        if (trimmed.startsWith(prefix)) {
+          return decodeURIComponent(trimmed.slice(prefix.length));
+        }
+      }
+      return '';
+    }
+
     async function fetchWithTimeout(url, options = {}, timeoutMs = 35000) {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      const method = String(options.method || 'GET').toUpperCase();
+      const headers = new Headers(options.headers || {});
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+        const csrfToken = getCookieValue('auditmal_csrf');
+        if (csrfToken && !headers.has('X-CSRF-Token')) {
+          headers.set('X-CSRF-Token', csrfToken);
+        }
+      }
       try {
-        return await fetch(url, { ...options, signal: controller ? controller.signal : undefined });
+        return await fetch(url, {
+          ...options,
+          headers,
+          credentials: 'same-origin',
+          signal: controller ? controller.signal : undefined
+        });
       } finally {
         if (timer) clearTimeout(timer);
       }
@@ -3529,12 +4140,23 @@ HTML_PAGE = """<!DOCTYPE html>
       const [whitepaperOpen, setWhitepaperOpen] = useState(false);
       const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
       const [portfolioOpen, setPortfolioOpen] = useState(false);
+      const [currentUser, setCurrentUser] = useState(null);
+      const [authLoading, setAuthLoading] = useState(true);
+      const [authModalOpen, setAuthModalOpen] = useState(false);
+      const [authMode, setAuthMode] = useState('login');
+      const [authEmail, setAuthEmail] = useState('');
+      const [authPassword, setAuthPassword] = useState('');
+      const [authShowPw, setAuthShowPw] = useState(false);
+      const [authError, setAuthError] = useState(null);
+      const [authBusy, setAuthBusy] = useState(false);
+      const [accountMenuOpen, setAccountMenuOpen] = useState(false);
       const [twText, setTwText] = useState('');
       const searchRef = useRef(null);
       const heroSearchRef = useRef(null);
       const cmdInputRef = useRef(null);
       const menuRef = useRef(null);
       const watchlistRef = useRef(null);
+      const accountRef = useRef(null);
       const newsReelRef = useRef(null);
       const approvedReelRef = useRef(null);
 
@@ -3831,23 +4453,123 @@ HTML_PAGE = """<!DOCTYPE html>
       .finally(() => setApprovedLoading(false));
   }, [policyMode]);
 
+      const EMPTY_PORTFOLIO = useMemo(() => ({
+        holdings: [],
+        summary: { count: 0, total_value: 0, total_cost: 0, total_pnl: 0, total_pnl_pct: 0, compliant_weight_pct: 0, total_dividends_received: 0, total_tathir_due: 0 }
+      }), []);
+
+      const refreshAuth = useCallback(async () => {
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/auth/me`, {}, 15000);
+          if (r.ok) {
+            const j = await r.json();
+            setCurrentUser(j?.authenticated ? j.user : null);
+          } else {
+            setCurrentUser(null);
+          }
+        } catch (_) {
+          setCurrentUser(null);
+        } finally {
+          setAuthLoading(false);
+        }
+      }, []);
+
+      useEffect(() => {
+        refreshAuth();
+      }, [refreshAuth]);
+
+      const openAuthModal = useCallback((mode = 'login') => {
+        setAuthMode(mode);
+        setAuthError(null);
+        setAuthPassword('');
+        setAuthShowPw(false);
+        setAuthModalOpen(true);
+        setAccountMenuOpen(false);
+      }, []);
+
       const refreshPortfolio = useCallback(async () => {
+        if (!currentUser) {
+          setPortfolioData(EMPTY_PORTFOLIO);
+          return;
+        }
         try {
           const r = await fetchWithTimeout(`${API_BASE_URL}/api/portfolio`);
+          if (r.status === 401) {
+            setCurrentUser(null);
+            setPortfolioData(EMPTY_PORTFOLIO);
+            return;
+          }
           if (r.ok) {
             const j = await r.json();
             setPortfolioData(j);
           }
         } catch (_) {}
-      }, []);
+      }, [currentUser, EMPTY_PORTFOLIO]);
 
       useEffect(() => {
         refreshPortfolio();
       }, [refreshPortfolio]);
 
+      const handleAuthSubmit = async (e) => {
+        e.preventDefault();
+        setAuthError(null);
+        const email = authEmail.trim();
+        if (!email || !authPassword) {
+          setAuthError('Please enter both your email and password.');
+          return;
+        }
+        if (authMode === 'signup' && (authPassword.length < 12 || authPassword.length > 128)) {
+          setAuthError('Password must be between 12 and 128 characters.');
+          return;
+        }
+        setAuthBusy(true);
+        try {
+          const endpoint = authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
+          const r = await fetchWithTimeout(`${API_BASE_URL}${endpoint}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password: authPassword })
+          }, 20000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            setAuthError(data.detail || 'Authentication failed. Please try again.');
+            return;
+          }
+          setCurrentUser(data.user || null);
+          setAuthPassword('');
+          setAuthModalOpen(false);
+        } catch (err) {
+          setAuthError(err?.message || 'Unable to reach authentication service.');
+        } finally {
+          setAuthBusy(false);
+        }
+      };
+
+      const handleLogout = async () => {
+        setAccountMenuOpen(false);
+        try {
+          await fetchWithTimeout(`${API_BASE_URL}/api/auth/logout`, { method: 'POST' }, 15000);
+        } catch (_) {}
+        setCurrentUser(null);
+        setPortfolioData(EMPTY_PORTFOLIO);
+      };
+
+      const handleLogoutAll = async () => {
+        setAccountMenuOpen(false);
+        try {
+          await fetchWithTimeout(`${API_BASE_URL}/api/auth/logout-all`, { method: 'POST' }, 15000);
+        } catch (_) {}
+        setCurrentUser(null);
+        setPortfolioData(EMPTY_PORTFOLIO);
+      };
+
       const handleSaveHolding = async (e) => {
         e.preventDefault();
         setPfError(null);
+        if (!currentUser) {
+          openAuthModal('login');
+          return;
+        }
         const sym = (pfTicker || selectedTicker).trim().toUpperCase();
         const sh = parseFloat(pfShares);
         const cost = parseFloat(pfAvgCost);
@@ -3863,6 +4585,12 @@ HTML_PAGE = """<!DOCTYPE html>
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ticker: sym, shares: sh, avg_cost: cost, dividends_received: div })
           }, 20000);
+          if (r.status === 401) {
+            setCurrentUser(null);
+            setPortfolioData(EMPTY_PORTFOLIO);
+            openAuthModal('login');
+            return;
+          }
           if (!r.ok) {
             const err = await r.json().catch(() => ({}));
             setPfError(err.detail || 'Could not save holding.');
@@ -3881,9 +4609,19 @@ HTML_PAGE = """<!DOCTYPE html>
       };
 
       const handleDeleteHolding = async (sym) => {
+        if (!currentUser) {
+          openAuthModal('login');
+          return;
+        }
         setPfBusy(true);
         try {
           const r = await fetchWithTimeout(`${API_BASE_URL}/api/portfolio/holdings/${encodeURIComponent(sym)}`, { method: 'DELETE' });
+          if (r.status === 401) {
+            setCurrentUser(null);
+            setPortfolioData(EMPTY_PORTFOLIO);
+            openAuthModal('login');
+            return;
+          }
           if (r.ok) setPortfolioData(await r.json());
         } finally {
           setPfBusy(false);
@@ -3917,6 +4655,7 @@ HTML_PAGE = """<!DOCTYPE html>
           if (!inHeaderSearch && !inHeroSearch) setIsSearchOpen(false);
           if (menuRef.current && !menuRef.current.contains(e.target)) setMenuOpen(false);
           if (watchlistRef.current && !watchlistRef.current.contains(e.target)) setWatchlistOpen(false);
+          if (accountRef.current && !accountRef.current.contains(e.target)) setAccountMenuOpen(false);
         };
         document.addEventListener('mousedown', onDown);
         return () => document.removeEventListener('mousedown', onDown);
@@ -4165,8 +4904,49 @@ HTML_PAGE = """<!DOCTYPE html>
                 >
                   <svg className="w-4 h-4 text-[#D4AF37]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" /></svg>
                   <span className="hidden sm:inline">Portfolio</span>
-                  <span className="font-tabular text-[10px] px-1.5 py-0.5 rounded-full bg-[#080B09]/80 text-[#E9CE73] border border-[#D4AF37]/35">{portfolioData.summary?.count || 0}</span>
+                  <span className="font-tabular text-[10px] px-1.5 py-0.5 rounded-full bg-[#080B09]/80 text-[#E9CE73] border border-[#D4AF37]/35">{currentUser ? (portfolioData.summary?.count || 0) : '🔒'}</span>
                 </button>
+                <div ref={accountRef} className="relative">
+                  {currentUser ? (
+                    <>
+                      <button
+                        onClick={() => setAccountMenuOpen((o) => !o)}
+                        className="px-3 py-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-xs font-semibold text-[#F3DC8B] transition-colors flex items-center gap-2 max-w-[180px]"
+                        title={currentUser.email}
+                      >
+                        <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                        <span className="truncate hidden sm:inline">{currentUser.email}</span>
+                        <span className="sm:hidden">Account</span>
+                      </button>
+                      {accountMenuOpen && (
+                        <div className="anim-fade absolute right-0 mt-2 w-64 bg-[#0F1612] text-[#E7EFEA] rounded-xl shadow-2xl border border-[#D4AF37]/35 py-2 z-50 text-xs">
+                          <div className="px-4 py-2 border-b border-emerald-900/50">
+                            <div className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/55">Signed In Vault</div>
+                            <div className="font-medium text-white truncate mt-0.5">{currentUser.email}</div>
+                          </div>
+                          <button onClick={() => { setAccountMenuOpen(false); setPortfolioOpen(true); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100 flex items-center justify-between">
+                            <span>Open Portfolio Vault</span>
+                            <span className="font-tabular text-[10px] text-[#E9CE73]">{portfolioData.summary?.count || 0}</span>
+                          </button>
+                          <button onClick={handleLogout} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100/90">
+                            Sign Out
+                          </button>
+                          <button onClick={handleLogoutAll} className="w-full px-4 py-2.5 text-left hover:bg-red-950/50 text-red-300 border-t border-emerald-900/40 mt-1 pt-2.5">
+                            Sign Out All Devices
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <button
+                      onClick={() => openAuthModal('login')}
+                      disabled={authLoading}
+                      className="px-3.5 py-2 rounded-xl bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/45 text-xs font-semibold text-[#F3DC8B] transition-colors whitespace-nowrap disabled:opacity-60"
+                    >
+                      Sign In
+                    </button>
+                  )}
+                </div>
                 <div ref={menuRef} className="relative">
                   <button onClick={() => setMenuOpen((o) => !o)} className="p-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-emerald-900/70 hover:border-[#D4AF37]/50 text-emerald-100/80 hover:text-[#D4AF37] transition-colors" title="Whitepaper &amp; Legal" aria-label="Open menu">
                     <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.9"><path strokeLinecap="round" strokeLinejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" /></svg>
@@ -4288,13 +5068,27 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div className="flex items-center justify-between pb-4 border-b border-emerald-900/60">
                   <div>
                     <h2 className="font-luxury text-2xl font-bold gold-text-grad">Private Portfolio Vault &amp; Combined Tathir</h2>
-                    <p className="text-xs text-emerald-200/60">Saved locally in SQLite • Live P&amp;L, compliant weight &amp; Shariah purification</p>
+                    <p className="text-xs text-emerald-200/60">{currentUser ? `Isolated vault for ${currentUser.email} • Live P&L, compliant weight & Shariah purification` : 'Encrypted session-protected vault • Sign in to save holdings & calculate Tathir'}</p>
                   </div>
                   <div className="flex items-center gap-2">
-                    <button onClick={refreshPortfolio} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#064E3B]/50 hover:bg-[#064E3B] text-emerald-200 border border-[#10B981]/35">↻ Refresh</button>
+                    {currentUser && <button onClick={refreshPortfolio} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#064E3B]/50 hover:bg-[#064E3B] text-emerald-200 border border-[#10B981]/35">↻ Refresh</button>}
                     <button onClick={() => setPortfolioOpen(false)} className="px-2.5 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold">✕</button>
                   </div>
                 </div>
+                {!currentUser ? (
+                  <div className="obsidian-card-gold rounded-2xl p-8 text-center space-y-5 my-8">
+                    <div className="w-12 h-12 mx-auto rounded-2xl bg-[#064E3B]/60 border border-[#D4AF37]/45 flex items-center justify-center text-[#F3DC8B] text-xl">🔒</div>
+                    <div className="space-y-2 max-w-md mx-auto">
+                      <h3 className="font-luxury text-2xl font-bold text-[#F7F2E2]">Sign In to Access Your Private Portfolio Vault</h3>
+                      <p className="text-xs text-emerald-100/75 leading-relaxed">Your holdings, cost basis, and combined Tathir purification totals are strictly isolated per account and protected with Argon2id + HttpOnly sessions.</p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                      <button onClick={() => openAuthModal('login')} className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white text-xs font-semibold shadow-lg">Sign In</button>
+                      <button onClick={() => openAuthModal('signup')} className="px-5 py-2.5 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-[#F3DC8B] text-xs font-semibold">Create Account</button>
+                    </div>
+                  </div>
+                ) : (
+                <>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-tabular items-stretch">
                   <div className="obsidian-card tile-hover h-full flex flex-col justify-between rounded-xl p-3.5"><span className="text-[10px] font-sans uppercase tracking-wider text-emerald-200/55 block">Total Value</span><strong className="text-lg text-white mt-1 block">${(portfolioData.summary?.total_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></div>
                   <div className="obsidian-card tile-hover h-full flex flex-col justify-between rounded-xl p-3.5"><span className="text-[10px] font-sans uppercase tracking-wider text-emerald-200/55 block">Unrealized P&amp;L</span><strong className={`text-lg mt-1 block ${(portfolioData.summary?.total_pnl || 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{(portfolioData.summary?.total_pnl || 0) >= 0 ? '+' : ''}${(portfolioData.summary?.total_pnl || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong><span className="text-[10px] text-emerald-100/50">({(portfolioData.summary?.total_pnl_pct || 0).toFixed(2)}%)</span></div>
@@ -4339,6 +5133,120 @@ HTML_PAGE = """<!DOCTYPE html>
                 ) : (
                   <div className="text-xs text-emerald-100/55 text-center py-8 bg-[#0F1612] rounded-xl border border-dashed border-emerald-900/70">No holdings saved yet. Add a position above to track live P&amp;L, compliance weight, and combined Tathir purification.</div>
                 )}
+                </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {authModalOpen && (
+            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => !authBusy && setAuthModalOpen(false)}>
+              <div className="anim-fade w-full max-w-md bg-[#0B110E] border border-[#D4AF37]/40 rounded-2xl shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
+                <div className="px-6 pt-6 pb-4 border-b border-emerald-900/60 flex items-start justify-between gap-4">
+                  <div>
+                    <div className="text-[10px] font-tabular uppercase tracking-[0.18em] text-[#E9CE73]">AuditMAL Security Vault</div>
+                    <h2 className="font-luxury text-2xl font-bold text-[#F7F2E2] mt-1">
+                      {authMode === 'signup' ? 'Create Your Account' : 'Sign In to AuditMAL'}
+                    </h2>
+                    <p className="text-xs text-emerald-200/65 mt-1">
+                      {authMode === 'signup'
+                        ? 'Private per-user portfolio isolation protected with Argon2id & HttpOnly sessions.'
+                        : 'Access your private Portfolio Vault and combined Tathir calculations.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={() => setAuthModalOpen(false)}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold text-xs disabled:opacity-50"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="px-6 pt-4">
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#080B09] border border-emerald-900/60 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => { setAuthMode('login'); setAuthError(null); }}
+                      className={`py-2 rounded-lg transition-colors ${authMode === 'login' ? 'bg-[#064E3B] text-[#F3DC8B] border border-[#D4AF37]/35' : 'text-emerald-100/60 hover:text-white'}`}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setAuthMode('signup'); setAuthError(null); }}
+                      className={`py-2 rounded-lg transition-colors ${authMode === 'signup' ? 'bg-[#064E3B] text-[#F3DC8B] border border-[#D4AF37]/35' : 'text-emerald-100/60 hover:text-white'}`}
+                    >
+                      Create Account
+                    </button>
+                  </div>
+                </div>
+
+                <form onSubmit={handleAuthSubmit} className="p-6 space-y-4 text-xs">
+                  <div>
+                    <label className="block text-[10px] font-tabular uppercase tracking-wider text-emerald-200/70 mb-1.5">Email Address</label>
+                    <input
+                      type="email"
+                      autoComplete="email"
+                      required
+                      value={authEmail}
+                      onChange={(e) => setAuthEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-emerald-900/80 bg-[#080B09] text-white placeholder-emerald-100/35 focus:outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/70">Password</label>
+                      {authMode === 'signup' && (
+                        <span className={`font-tabular text-[10px] ${authPassword.length >= 12 && authPassword.length <= 128 ? 'text-emerald-400' : 'text-emerald-200/50'}`}>
+                          {authPassword.length}/12+ chars
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative flex items-center">
+                      <input
+                        type={authShowPw ? 'text' : 'password'}
+                        autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                        required
+                        minLength={authMode === 'signup' ? 12 : 1}
+                        maxLength={128}
+                        value={authPassword}
+                        onChange={(e) => setAuthPassword(e.target.value)}
+                        placeholder={authMode === 'signup' ? 'Minimum 12 characters' : 'Enter your password'}
+                        className="w-full pl-3.5 pr-16 py-2.5 rounded-xl border border-emerald-900/80 bg-[#080B09] text-white placeholder-emerald-100/35 focus:outline-none focus:border-[#D4AF37]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setAuthShowPw((v) => !v)}
+                        className="absolute right-2.5 px-2 py-1 rounded-md text-[10px] font-tabular text-[#E9CE73] hover:bg-[#0F1612]"
+                      >
+                        {authShowPw ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {authError && (
+                    <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/45 rounded-xl px-3.5 py-2.5">
+                      {authError}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="w-full py-3 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white font-semibold tracking-wide transition-all disabled:opacity-60 shadow-lg"
+                  >
+                    {authBusy
+                      ? (authMode === 'signup' ? 'Creating Account...' : 'Signing In...')
+                      : (authMode === 'signup' ? 'Create Account & Enter Vault' : 'Sign In')}
+                  </button>
+
+                  <p className="text-[11px] text-emerald-100/45 text-center leading-relaxed">
+                    Sessions use HttpOnly cookies with CSRF protection and automatic 15-minute lockout after 5 failed attempts.
+                  </p>
+                </form>
               </div>
             </div>
           )}

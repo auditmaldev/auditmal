@@ -10,6 +10,10 @@ services:
         value: 3.11.9
       - key: SEC_USER_AGENT
         value: AuditMAL/1.0 (contact@auditmal.org)
+      - key: AUTH_PEPPER
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
       - key: ALPACA_API_KEY
         sync: false
       - key: ALPACA_API_SECRET
