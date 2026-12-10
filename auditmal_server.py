@@ -70,11 +70,23 @@ CSRF_COOKIE_NAME = "auditmal_csrf"
 COOKIE_SECURE_ENV = os.getenv("COOKIE_SECURE", "").strip().lower()
 
 
+def _resolve_database_url() -> str:
+    """Resolve a PostgreSQL connection string from common Render/Neon env var names,
+    stripping accidental surrounding quotes and normalizing postgres:// -> postgresql://."""
+    for key in ("DATABASE_URL", "POSTGRES_URL", "POSTGRESQL_URL", "NEON_DATABASE_URL"):
+        raw = os.getenv(key, "").strip().strip('"').strip("'").strip()
+        if raw:
+            if raw.startswith("postgres://"):
+                raw = "postgresql://" + raw[len("postgres://"):]
+            return raw
+    return ""
+
+
 def _resolve_stable_auth_pepper() -> str:
     env_pepper = os.getenv("AUTH_PEPPER", "").strip()
     if env_pepper:
         return env_pepper
-    db_url = os.getenv("DATABASE_URL", "").strip()
+    db_url = _resolve_database_url()
     if db_url:
         # Stable across Render restarts/redeploys when AUTH_PEPPER is not explicitly configured
         return hmac.new(b"auditmal-stable-pepper-v1", db_url.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -155,7 +167,7 @@ MARKETAUX_API_KEY = os.getenv("MARKETAUX_API_KEY", "").strip()
 SEC_USER_AGENT = os.getenv("SEC_USER_AGENT", "AuditMAL/1.0 (compliance-audit@auditmal.org)").strip()
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auditmal_cache.db")
 USER_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auditmal_users.db")
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DATABASE_URL = _resolve_database_url()
 WHITEPAPER_PDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "AuditMAL_Whitepaper_v2.0.pdf")
 
 
@@ -330,15 +342,12 @@ def init_user_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_tier TEXT NOT NULL DEFAULT 'FREE'")
-            for uid, uemail, uname in conn.execute("SELECT id, email, username FROM users").fetchall():
+            for uid, uemail, _uname in conn.execute("SELECT id, email, username FROM users").fetchall():
                 if _is_permanent_admin_email(uemail):
-                    if uname is None:
-                        conn.execute("DELETE FROM users WHERE id = ?", (uid,))
-                    else:
-                        conn.execute(
-                            "UPDATE users SET role = 'admin', plan_tier = 'PRO_LIFETIME' WHERE id = ?",
-                            (uid,),
-                        )
+                    conn.execute(
+                        "UPDATE users SET role = 'admin', plan_tier = 'PRO_LIFETIME' WHERE id = ?",
+                        (uid,),
+                    )
             conn.commit()
             # Run optional backfill & unique indexes in isolated connections so legacy duplicates never abort the Postgres transaction
             try:
@@ -466,15 +475,17 @@ def init_user_db() -> None:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username)) WHERE username IS NOT NULL"
         )
-        for uid, uemail, uname in conn.execute("SELECT id, email, username FROM users").fetchall():
+        if IS_PROD:
+            logger.warning(
+                "DATABASE_URL is not configured in production — user accounts are stored in ephemeral SQLite "
+                "and will be wiped on every Render redeploy. Set DATABASE_URL to your Neon PostgreSQL URI in Render."
+            )
+        for uid, uemail, _uname in conn.execute("SELECT id, email, username FROM users").fetchall():
             if _is_permanent_admin_email(uemail):
-                if uname is None:
-                    conn.execute("DELETE FROM users WHERE id = ?", (uid,))
-                else:
-                    conn.execute(
-                        "UPDATE users SET role = 'admin', plan_tier = 'PRO_LIFETIME' WHERE id = ?",
-                        (uid,),
-                    )
+                conn.execute(
+                    "UPDATE users SET role = 'admin', plan_tier = 'PRO_LIFETIME' WHERE id = ?",
+                    (uid,),
+                )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sessions (
@@ -2425,10 +2436,14 @@ async def health():
         active_sources.append("Marketaux")
     active_sources.append("SEC EDGAR")
 
+    pg_active = _use_postgres()
     return {
         "status": "ok",
         "quarter": _current_quarter_key(),
         "data_sources": active_sources,
+        "user_db": "postgresql" if pg_active else "sqlite",
+        "user_db_persistent": pg_active,
+        "auth_pepper_persistent": bool(os.getenv("AUTH_PEPPER", "").strip() or pg_active),
     }
 
 

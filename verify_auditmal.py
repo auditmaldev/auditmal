@@ -246,6 +246,26 @@ def main() -> int:
             "selectReqIdRef" in html and "selectAbortRef" in html and "isStockLoaded" in html and "detT3Score" in html,
             "missing race guard or deterministic Ethics score in HTML",
         )
+        r_health_pg = client.get("/api/health").json()
+        check(
+            "/api/health reports user_db and persistence flags",
+            r_health_pg.get("user_db") in ("postgresql", "sqlite") and "user_db_persistent" in r_health_pg and "auth_pepper_persistent" in r_health_pg,
+            f"health={r_health_pg}",
+        )
+        orig_db_env = os.environ.get("DATABASE_URL")
+        try:
+            os.environ["DATABASE_URL"] = ' "postgres://user:pass@ep-test.neon.tech/neondb?sslmode=require" '
+            norm_url = auditmal_server._resolve_database_url()
+            check(
+                "_resolve_database_url normalizes postgres:// and strips quotes",
+                norm_url == "postgresql://user:pass@ep-test.neon.tech/neondb?sslmode=require",
+                f"norm_url={norm_url}",
+            )
+        finally:
+            if orig_db_env is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = orig_db_env
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)
