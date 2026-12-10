@@ -3514,8 +3514,10 @@ def _evaluate_holding_snapshot(stock: Dict[str, Any], policy_mode: str = "STRICT
     mc36 = stock.get("market_cap_36m") or stock.get("market_cap_pit")
     debt = stock.get("total_debt")
     cash = stock.get("cash_and_marketable")
+    total_assets = stock.get("total_assets")
     debt_pct = round((debt / mc36) * 100.0, 2) if (mc36 and mc36 > 0 and debt is not None) else None
     cash_pct = round((cash / mc36) * 100.0, 2) if (mc36 and mc36 > 0 and cash is not None) else None
+    debt_to_assets_pct = round((debt / total_assets) * 100.0, 2) if (total_assets and total_assets > 0 and debt is not None) else None
 
     haystack = " | ".join(
         str(stock.get(k) or "")
@@ -3530,6 +3532,7 @@ def _evaluate_holding_snapshot(stock: Dict[str, Any], policy_mode: str = "STRICT
     )
     prohibited_svcs = stock.get("prohibited_services") or []
     t1_registry_hard_fail = any(s.get("tier") == "Tier 1" and s.get("severity") == "HARD_FAIL" for s in prohibited_svcs)
+    t1_registry_borderline = any(s.get("tier") == "Tier 1" and s.get("severity") == "BORDERLINE" for s in prohibited_svcs)
     prohibited_sector = (
         bool(_SERVER_PROHIBITED_RE.search(haystack))
         or stock.get("asset_type") == "PFD"
@@ -3548,12 +3551,16 @@ def _evaluate_holding_snapshot(stock: Dict[str, Any], policy_mode: str = "STRICT
         or stock.get("lda_flag")
     )
     t1_fail = prohibited_sector or (impure_pct is not None and impure_pct >= 5.0)
-    t2_fail = (debt_pct is not None and debt_pct >= 30.0) or (cash_pct is not None and cash_pct >= 30.0)
-    is_borderline_media = media_flag is not None and media_flag.get("type") == "BORDERLINE"
+    t2_fail = (
+        (debt_pct is not None and debt_pct >= 30.0)
+        or (cash_pct is not None and cash_pct >= 30.0)
+        or (policy_mode == "STRICT" and debt_to_assets_pct is not None and debt_to_assets_pct >= 33.0)
+    )
+    is_borderline_t1 = (media_flag is not None and media_flag.get("type") == "BORDERLINE") or t1_registry_borderline
 
     if t1_fail or t2_fail or t3_fail:
         status = "NON_COMPLIANT"
-    elif is_borderline_media or impure_pct is None or debt_pct is None or cash_pct is None:
+    elif is_borderline_t1 or impure_pct is None or debt_pct is None or cash_pct is None:
         status = "DOUBTFUL_AUDIT_REQUIRED"
     elif impure_pct > 0:
         status = "COMPLIANT_WITH_PURIFICATION"
@@ -4055,27 +4062,57 @@ HTML_PAGE = """<!DOCTYPE html>
       if (t3.pacDisbursements4yrUsd > 0 || t3.ldaFlag) hardGateReasons.push('Tier 3 Rule 3.2: PAC/lobbying disbursements violate zero-tolerance rule.');
 
       const aiT3Score = typeof aiReview?.ethicsScore === 'number' ? aiReview.ethicsScore : (policyMode === 'STRICT' ? t3.strictScore : t3.standardScore);
+      const clampedT3 = Math.max(0, Math.min(30, Number(Number(aiT3Score || 0).toFixed(1))));
+      const t1Failed = Boolean(
+        t1.prohibitedSectorFlag || !t1.corePermissible || aiReview?.tier1QualitativeFlag
+        || t1.preferredShareFlag || PREFERRED_SHARE_REGEX.test(stock.ticker)
+        || (t1.impureRevenueRatioPct !== null && t1.impureRevenueRatioPct !== undefined && t1.impureRevenueRatioPct >= 5.0)
+      );
+      const t2Failed = Boolean(
+        (t2.debtRatio36mPct !== null && t2.debtRatio36mPct !== undefined && t2.debtRatio36mPct >= 30.0)
+        || (t2.cashRatio36mPct !== null && t2.cashRatio36mPct !== undefined && t2.cashRatio36mPct >= 30.0)
+        || (policyMode === 'STRICT' && t2.debtToAssetsPct !== null && t2.debtToAssetsPct !== undefined && t2.debtToAssetsPct >= 33.0)
+      );
+      const t3Failed = Boolean(
+        t3.sipriMatch || t3.kineticDodUsd > 0 || geoTriggers
+        || ((aiReview?.aiGeopoliticalFlag || aiReview?.ethicsHardGate) && !(geoIsStrictOnly && policyMode === 'STANDARD'))
+        || t3.dodRatioPct >= 1.0 || t3.pacDisbursements4yrUsd > 0 || t3.ldaFlag
+      );
+      const computedT1 = t1Failed ? 0.0 : (t1.impureRevenueRatioPct !== null && t1.impureRevenueRatioPct !== undefined ? t1.score : null);
+      const computedT2 = t2Failed ? 0.0 : (t2.debtRatio36mPct !== null && t2.cashRatio36mPct !== null ? t2.score : null);
+      const computedT3 = t3Failed ? 0.0 : clampedT3;
       if (hardGateReasons.length > 0) {
         return {
           overallStatus: 'NON_COMPLIANT',
           totalScore: 0.0,
-          t1Score: (t1.prohibitedSectorFlag || aiReview?.tier1QualitativeFlag || (t1.impureRevenueRatioPct ?? 0) >= 5.0) ? 0.0 : t1.score,
-          t2Score: ((t2.debtRatio36mPct ?? 0) >= 30.0 || (t2.cashRatio36mPct ?? 0) >= 30.0) ? 0.0 : t2.score,
-          t3Score: 0.0,
+          t1Score: computedT1,
+          t2Score: computedT2,
+          t3Score: computedT3,
+          t1Failed, t2Failed, t3Failed,
           hardGateTriggered: true,
           hardGateReasons
         };
       }
       const borderlineReason = t1.mediaBorderlineReason || aiReview?.tier1BorderlineFlag || null;
       if (borderlineReason || t1.impureRevenueRatioPct === null || t2.debtRatio36mPct === null || t2.cashRatio36mPct === null) {
-        return { overallStatus: 'DOUBTFUL_AUDIT_REQUIRED', totalScore: null, t1Score: null, t2Score: null, t3Score: aiT3Score, hardGateTriggered: false, borderlineTriggered: Boolean(borderlineReason), hardGateReasons: [borderlineReason || 'Missing XBRL fields — manual review required.'] };
+        return {
+          overallStatus: 'DOUBTFUL_AUDIT_REQUIRED',
+          totalScore: null,
+          t1Score: borderlineReason ? null : computedT1,
+          t2Score: computedT2,
+          t3Score: computedT3,
+          t1Failed: false, t2Failed: false, t3Failed: false,
+          hardGateTriggered: false,
+          borderlineTriggered: Boolean(borderlineReason),
+          hardGateReasons: [borderlineReason || 'Missing XBRL fields — manual review required.']
+        };
       }
-      const t3Score = Math.max(0, Math.min(30, Number(Number(aiT3Score || 0).toFixed(1))));
-      const totalScore = Math.min(100, Number((t1.score + t2.score + t3Score).toFixed(1)));
+      const totalScore = Math.min(100, Number((t1.score + t2.score + clampedT3).toFixed(1)));
       const pitWarn = t2.pitVolatilityWarning;
       return {
         overallStatus: pitWarn ? 'COMPLIANT_WITH_VOLATILITY_WARNING' : (t1.impureRevenueRatioPct > 0 ? 'COMPLIANT_WITH_PURIFICATION' : 'COMPLIANT'),
-        totalScore, t1Score: t1.score, t2Score: t2.score, t3Score,
+        totalScore, t1Score: t1.score, t2Score: t2.score, t3Score: clampedT3,
+        t1Failed: false, t2Failed: false, t3Failed: false,
         hardGateTriggered: false, hardGateReasons: []
       };
     }
@@ -7274,10 +7311,37 @@ HTML_PAGE = """<!DOCTYPE html>
                           </div>
                         </div>
                         <RadialComplianceGauge score={activeEval.totalScore} status={activeEval.overallStatus} />
-                        <div className="grid grid-cols-3 gap-2 text-center font-tabular">
-                          <div className="rounded-xl bg-[#080B09]/80 border border-emerald-900/60 p-2.5"><span className="text-[9px] font-sans uppercase tracking-widest text-emerald-200/55 block">Tier 1</span><strong className="text-sm text-white">{activeEval.t1Score ?? 'N/A'}</strong><span className="text-[10px] text-emerald-200/45">/35</span></div>
-                          <div className="rounded-xl bg-[#080B09]/80 border border-emerald-900/60 p-2.5"><span className="text-[9px] font-sans uppercase tracking-widest text-emerald-200/55 block">Tier 2</span><strong className="text-sm text-white">{activeEval.t2Score ?? 'N/A'}</strong><span className="text-[10px] text-emerald-200/45">/35</span></div>
-                          <div className="rounded-xl bg-[#080B09]/80 border border-[#D4AF37]/25 p-2.5"><span className="text-[9px] font-sans uppercase tracking-widest text-[#E9CE73]/75 block">Tier 3</span><strong className="text-sm text-[#F3DC8B]">{activeEval.t3Score?.toFixed(1) ?? '0.0'}</strong><span className="text-[10px] text-[#E9CE73]/50">/30</span></div>
+                        <div className="grid grid-cols-3 gap-2.5 text-center font-tabular">
+                          <div className={`rounded-xl p-3 border transition-colors flex flex-col items-center justify-between gap-1.5 ${activeEval.t1Failed ? 'bg-red-950/45 border-red-500/50' : activeEval.t1Score == null ? 'bg-amber-950/35 border-amber-500/40' : 'bg-gradient-to-b from-[#0A2218] to-[#08120E] border-emerald-500/45 shadow-sm'}`}>
+                            <div className={`w-7 h-7 rounded-lg flex items-center justify-center border ${activeEval.t1Failed ? 'bg-red-950/80 border-red-500/45 text-red-300' : 'bg-emerald-950/80 border-emerald-500/40 text-emerald-300'}`}>
+                              <UiIcon name="shield-check" className="w-3.5 h-3.5" />
+                            </div>
+                            <span className="text-[11px] font-sans font-semibold tracking-tight text-emerald-50 leading-tight">Business</span>
+                            <div className="leading-none">
+                              <strong className={`text-base font-extrabold ${activeEval.t1Failed ? 'text-red-300' : activeEval.t1Score == null ? 'text-amber-200' : 'text-white'}`}>{activeEval.t1Score != null ? Number(activeEval.t1Score).toFixed(1) : 'N/A'}</strong>
+                              <span className="text-[11px] text-emerald-200/65 font-semibold">/35</span>
+                            </div>
+                          </div>
+                          <div className={`rounded-xl p-3 border transition-colors flex flex-col items-center justify-between gap-1.5 ${activeEval.t2Failed ? 'bg-red-950/45 border-red-500/50' : activeEval.t2Score == null ? 'bg-amber-950/35 border-amber-500/40' : 'bg-gradient-to-b from-[#0A2022] to-[#081113] border-teal-500/45 shadow-sm'}`}>
+                            <div className={`w-7 h-7 rounded-lg flex items-center justify-center border ${activeEval.t2Failed ? 'bg-red-950/80 border-red-500/45 text-red-300' : 'bg-teal-950/80 border-teal-500/40 text-teal-300'}`}>
+                              <UiIcon name="scale" className="w-3.5 h-3.5" />
+                            </div>
+                            <span className="text-[11px] font-sans font-semibold tracking-tight text-teal-50 leading-tight">Balance Sheet</span>
+                            <div className="leading-none">
+                              <strong className={`text-base font-extrabold ${activeEval.t2Failed ? 'text-red-300' : activeEval.t2Score == null ? 'text-amber-200' : 'text-white'}`}>{activeEval.t2Score != null ? Number(activeEval.t2Score).toFixed(1) : 'N/A'}</strong>
+                              <span className="text-[11px] text-teal-200/65 font-semibold">/35</span>
+                            </div>
+                          </div>
+                          <div className={`rounded-xl p-3 border transition-colors flex flex-col items-center justify-between gap-1.5 ${activeEval.t3Failed ? 'bg-red-950/45 border-red-500/50' : 'bg-gradient-to-b from-[#1D180A] to-[#100E08] border-[#D4AF37]/50 shadow-sm'}`}>
+                            <div className={`w-7 h-7 rounded-lg flex items-center justify-center border ${activeEval.t3Failed ? 'bg-red-950/80 border-red-500/45 text-red-300' : 'bg-[#D4AF37]/15 border-[#D4AF37]/45 text-[#F3DC8B]'}`}>
+                              <UiIcon name="globe" className="w-3.5 h-3.5" />
+                            </div>
+                            <span className="text-[11px] font-sans font-semibold tracking-tight text-[#F7E7A9] leading-tight">Ethics</span>
+                            <div className="leading-none">
+                              <strong className={`text-base font-extrabold ${activeEval.t3Failed ? 'text-red-300' : 'text-[#F3DC8B]'}`}>{activeEval.t3Score != null ? Number(activeEval.t3Score).toFixed(1) : '0.0'}</strong>
+                              <span className="text-[11px] text-[#E9CE73]/70 font-semibold">/30</span>
+                            </div>
+                          </div>
                         </div>
                         {activeEval.hardGateTriggered && (
                           <div className="anim-fade p-3.5 rounded-xl bg-red-950/60 border border-red-500/40 text-xs text-red-200 flex items-start gap-2.5"><UiIcon name="alert-triangle" className="w-4 h-4 text-red-400 mt-0.5" /><div><strong className="text-red-300">Hard-Gate Exclusion:</strong> {activeEval.hardGateReasons[0]}</div></div>
@@ -7549,7 +7613,7 @@ HTML_PAGE = """<!DOCTYPE html>
                       <div className="rounded-xl bg-[#0A100D] border border-emerald-900/60 hover:border-[#D4AF37]/40 transition-colors overflow-hidden">
                         <button onClick={() => setExpandedTier(expandedTier === 1 ? null : 1)} className="w-full p-3.5 text-left space-y-3">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="shield-check" className="w-4 h-4 text-[#10B981]" />Tier 1 — Core Business &amp; Purity</span>
+                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="shield-check" className="w-4 h-4 text-[#10B981]" />Core Business &amp; Purity</span>
                             <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeStock.tier1.status === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : activeStock.tier1.status === 'DOUBTFUL' ? 'bg-amber-950/70 text-amber-300' : 'bg-red-950/70 text-red-300'}`}>{activeStock.tier1.status}</span>
                           </div>
                           <ThresholdBar label="Impure &amp; Interest Revenue" valuePct={activeStock.tier1.impureRevenueRatioPct} thresholdPct={5.0} maxScalePct={10.0} breached={activeStock.tier1.prohibitedSectorFlag} />
@@ -7565,8 +7629,8 @@ HTML_PAGE = """<!DOCTYPE html>
                       <div className="rounded-xl bg-[#0A100D] border border-emerald-900/60 hover:border-[#D4AF37]/40 transition-colors overflow-hidden">
                         <button onClick={() => setExpandedTier(expandedTier === 2 ? null : 2)} className="w-full p-3.5 text-left space-y-3">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="scale" className="w-4 h-4 text-[#10B981]" />Tier 2 — Balance Sheet Riba &amp; Cash</span>
-                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeStock.tier2.status === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : activeStock.tier2.status === 'DOUBTFUL' ? 'bg-amber-950/70 text-amber-300' : 'bg-red-950/70 text-red-300'}`}>{activeStock.tier2.status}</span>
+                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="scale" className="w-4 h-4 text-teal-400" />Balance Sheet &amp; Riba</span>
+                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeEval.t2Failed ? 'bg-red-950/70 text-red-300' : activeStock.tier2.status === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : activeStock.tier2.status === 'DOUBTFUL' ? 'bg-amber-950/70 text-amber-300' : 'bg-red-950/70 text-red-300'}`}>{activeEval.t2Failed ? 'FAIL' : activeStock.tier2.status}</span>
                           </div>
                           <ThresholdBar label="Interest-Bearing Debt / 36M Cap" valuePct={activeStock.tier2.debtRatio36mPct} thresholdPct={30.0} maxScalePct={50.0} />
                           {activeStock.tier2.debtToAssetsPct !== null && activeStock.tier2.debtToAssetsPct !== undefined && (
@@ -7589,7 +7653,7 @@ HTML_PAGE = """<!DOCTYPE html>
                       <div className="rounded-xl bg-[#0A100D] border border-[#D4AF37]/25 hover:border-[#D4AF37]/55 transition-colors overflow-hidden">
                         <button onClick={() => setExpandedTier(expandedTier === 3 ? null : 3)} className="w-full p-3.5 text-left space-y-3">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="globe" className="w-4 h-4 text-[#D4AF37]" />Tier 3 — Defense, PAC &amp; Geopolitics</span>
+                            <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="globe" className="w-4 h-4 text-[#D4AF37]" />Ethics, Defense &amp; PAC</span>
                             <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${(policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus) === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : 'bg-red-950/70 text-red-300'}`}>{policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus}</span>
                           </div>
                           <ThresholdBar label="Dual-Use DoD Obligations" valuePct={activeStock.tier3.dodRatioPct} thresholdPct={1.0} maxScalePct={2.0} breached={Boolean((activeStock.tier3.geopoliticalFlag && (policyMode === 'STRICT' || (activeStock.tier3.geopoliticalFlag.mode || 'ALL') !== 'STRICT')) || activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0)} />
@@ -7708,9 +7772,9 @@ HTML_PAGE = """<!DOCTYPE html>
 
                   {expandedTile === 'standards' && (
                     <div className="space-y-4 text-sm text-emerald-50/90 leading-relaxed">
-                      <div className="p-4 rounded-xl bg-[#0A130F] border border-emerald-700/50"><strong className="text-emerald-300 block mb-1">Tier 1 — Core Business &amp; Revenue Purity (&lt;5% Cap)</strong>Screens out prohibited primary sectors (riba banking, alcohol, tobacco, pork, gambling, adult media, kinetic weapons) and caps total impure + interest revenue at strictly under 5.00% of total revenue.</div>
-                      <div className="p-4 rounded-xl bg-[#0A1415] border border-teal-700/50"><strong className="text-teal-300 block mb-1">Tier 2 — Balance Sheet Riba &amp; Cash (&lt;30% Cap)</strong>Measures total interest-bearing debt (excluding ASC 842 operating leases) and cash/interest-bearing marketable securities against trailing 36-month average market capitalization (AAOIFI Standard 21).</div>
-                      <div className="p-4 rounded-xl bg-[#16140C] border border-[#D4AF37]/45"><strong className="text-[#F3DC8B] block mb-1">Tier 3 — Defense, PAC &amp; Geopolitical Ethics</strong>Zero tolerance (0% cap) for kinetic weapons (SIPRI / PSC 10–14) and prohibited PAC/lobbying ties; dual-use DoD IT/cloud obligations capped at &lt;1.00% of revenue.</div>
+                      <div className="p-4 rounded-xl bg-[#0A130F] border border-emerald-700/50"><strong className="text-emerald-300 block mb-1">Core Business &amp; Revenue Purity (&lt;5% Cap)</strong>Screens out prohibited primary sectors (riba banking, alcohol, tobacco, pork, gambling, adult media, kinetic weapons) and caps total impure + interest revenue at strictly under 5.00% of total revenue.</div>
+                      <div className="p-4 rounded-xl bg-[#0A1415] border border-teal-700/50"><strong className="text-teal-300 block mb-1">Balance Sheet &amp; Riba Ratios (&lt;30% Cap)</strong>Measures total interest-bearing debt (excluding ASC 842 operating leases) and cash/interest-bearing marketable securities against trailing 36-month average market capitalization (AAOIFI Standard 21), plus a strict &lt;33% Debt / Total Assets cap.</div>
+                      <div className="p-4 rounded-xl bg-[#16140C] border border-[#D4AF37]/45"><strong className="text-[#F3DC8B] block mb-1">Ethics, Defense, PAC &amp; Geopolitics</strong>Zero tolerance (0% cap) for kinetic weapons (SIPRI / PSC 10–14) and prohibited PAC/lobbying ties; dual-use DoD IT/cloud obligations capped at &lt;1.00% of revenue.</div>
                     </div>
                   )}
 
@@ -7758,18 +7822,18 @@ HTML_PAGE = """<!DOCTYPE html>
                   {expandedTile === 'ledger' && (
                     <div className="space-y-4 text-sm text-emerald-50/90">
                       <div className="p-4 rounded-xl bg-[#0A120E] border border-emerald-800/60 space-y-1.5">
-                        <div className="font-bold text-emerald-300">Tier 1 — Core Business &amp; Revenue Purity ({activeStock.tier1.status})</div>
+                        <div className="font-bold text-emerald-300">Core Business &amp; Revenue Purity ({activeStock.tier1.status})</div>
                         <div><strong className="text-[#F3DC8B]">XBRL Citation:</strong> {activeStock.tier1.xbrlCitation}</div>
                         <div className="font-tabular">Impure Income: {fmtUsd(activeStock.tier1.interestIncomeUsd)} ÷ Revenue: {fmtUsd(activeStock.tier1.totalRevenueUsd)} = {Number.isFinite(activeStock.tier1.impureRevenueRatioPct) ? activeStock.tier1.impureRevenueRatioPct.toFixed(2) + '%' : 'N/A'}</div>
                       </div>
                       <div className="p-4 rounded-xl bg-[#0A1415] border border-teal-800/60 space-y-1.5 font-tabular">
-                        <div className="font-sans font-bold text-teal-300">Tier 2 — Balance Sheet Riba &amp; Cash ({activeStock.tier2.status})</div>
+                        <div className="font-sans font-bold text-teal-300">Balance Sheet &amp; Riba Ratios ({activeEval.t2Failed ? 'FAIL' : activeStock.tier2.status})</div>
                         <div>Debt (excl. ASC 842): {fmtUsd(activeStock.tier2.totalDebtUsd)} ÷ 36M Cap {fmtUsd(activeStock.marketCap36m)} ({activeStock.tier2.debtRatio36mPct?.toFixed(2) ?? 'N/A'}%)</div>
                         {activeStock.tier2.totalAssetsUsd > 0 && <div>Debt / Total Assets (Strict &lt;33%): {fmtUsd(activeStock.tier2.totalDebtUsd)} ÷ Assets {fmtUsd(activeStock.tier2.totalAssetsUsd)} ({activeStock.tier2.debtToAssetsPct?.toFixed(2) ?? 'N/A'}%)</div>}
                         <div>Cash &amp; Marketable: {fmtUsd(activeStock.tier2.cashAndMarketableUsd)} ÷ 36M Cap {fmtUsd(activeStock.marketCap36m)} ({activeStock.tier2.cashRatio36mPct?.toFixed(2) ?? 'N/A'}%)</div>
                       </div>
                       <div className="p-4 rounded-xl bg-[#15120A] border border-[#D4AF37]/40 space-y-1.5">
-                        <div className="font-bold text-[#F3DC8B]">Tier 3 — Defense, PAC &amp; Geopolitics ({policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus})</div>
+                        <div className="font-bold text-[#F3DC8B]">Ethics, Defense &amp; PAC ({policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus})</div>
                         <div><strong>Kinetic Weapons (SIPRI / PSC 10–14):</strong> {activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'FLAGGED (0% Cap)' : 'Clear'}</div>
                         <div><strong>DoD Dual-Use Cloud/IT:</strong> {Number(activeStock.tier3?.dodRatioPct || 0).toFixed(2)}% ({fmtUsd(activeStock.tier3?.dodAwardsUsd)}, Cap &lt;1.00%)</div>
                         <div><strong>PAC / Lobbying (4-Yr):</strong> {activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'FLAGGED' : 'Clear'}</div>
