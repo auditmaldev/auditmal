@@ -266,6 +266,26 @@ def main() -> int:
                 os.environ.pop("DATABASE_URL", None)
             else:
                 os.environ["DATABASE_URL"] = orig_db_env
+
+        # 6. Commodity futures support (GC=F, SI=F, CL=F, HE=F)
+        r_comm_s = client.get("/api/search?q=GC%3DF")
+        comm_tickers = [x.get("ticker") for x in (r_comm_s.json().get("results") or [])] if r_comm_s.status_code == 200 else []
+        check("GET /api/search?q=GC=F finds Gold Futures", r_comm_s.status_code == 200 and "GC=F" in comm_tickers, f"results={comm_tickers}")
+
+        r_comm_gold = client.get("/api/search?q=gold")
+        gold_tickers = [x.get("ticker") for x in (r_comm_gold.json().get("results") or [])] if r_comm_gold.status_code == 200 else []
+        check("GET /api/search?q=gold finds GC=F", r_comm_gold.status_code == 200 and "GC=F" in gold_tickers, f"results={gold_tickers}")
+
+        r_gc = client.get("/api/stock/GC%3DF")
+        gc_json = r_gc.json() if r_gc.status_code == 200 else {}
+        check(
+            "GET /api/stock/GC=F returns COMMODITY audit with AAOIFI futures screen",
+            r_gc.status_code == 200 and gc_json.get("asset_type") == "COMMODITY" and gc_json.get("company_name") == "Gold Futures" and len(gc_json.get("prohibited_services") or []) == 1,
+            f"status={r_gc.status_code} body={str(gc_json)[:160]}",
+        )
+
+        r_gc_chart = client.get("/api/stock/GC%3DF/chart?tf=1Y")
+        check("GET /api/stock/GC=F/chart?tf=1Y returns 200", r_gc_chart.status_code == 200, f"status={r_gc_chart.status_code}")
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)

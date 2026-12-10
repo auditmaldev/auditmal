@@ -108,7 +108,7 @@ _AUTH_PEPPER_VALUE = _resolve_stable_auth_pepper()
 AUTH_PEPPER_BYTES = _AUTH_PEPPER_VALUE.encode("utf-8")
 
 IS_PROD = bool(os.getenv("RENDER")) or os.getenv("ENV", "").strip().lower() == "production"
-TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,12}$")
+TICKER_RE = re.compile(r"^[A-Z0-9.\-=]{1,14}$")
 _REFRESH_COOLDOWN_SEC = 300.0
 _REFRESH_LAST_TS: Dict[str, float] = {}
 
@@ -118,6 +118,54 @@ def _validate_ticker(raw: str) -> str:
     if not TICKER_RE.match(sym):
         raise HTTPException(status_code=400, detail="Invalid ticker symbol.")
     return sym
+
+
+COMMODITY_CATALOG: Dict[str, Dict[str, Any]] = {
+    "GC=F": {"name": "Gold Futures", "exchange": "COMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": True, "alternatives": "SGOL, PHYS, GLDM (100% allocated physical gold)", "keywords": ["gold", "bullion", "xau", "precious metal", "commodity"]},
+    "SI=F": {"name": "Silver Futures", "exchange": "COMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": True, "alternatives": "PSLV, SIVR (100% allocated physical silver)", "keywords": ["silver", "xag", "precious metal", "commodity"]},
+    "PL=F": {"name": "Platinum Futures", "exchange": "NYMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": False, "alternatives": "PPLT (physical platinum bullion)", "keywords": ["platinum", "xpt", "precious metal", "commodity"]},
+    "PA=F": {"name": "Palladium Futures", "exchange": "NYMEX", "industry": "Precious Metals", "underlying_halal": True, "ribawi": False, "alternatives": "PALL (physical palladium bullion)", "keywords": ["palladium", "xpd", "precious metal", "commodity"]},
+    "HG=F": {"name": "Copper Futures", "exchange": "COMEX", "industry": "Industrial Metals", "underlying_halal": True, "ribawi": False, "alternatives": "Physical copper or Shariah-screened copper miners", "keywords": ["copper", "metal", "commodity"]},
+    "CL=F": {"name": "WTI Crude Oil Futures", "exchange": "NYMEX", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical oil or Shariah-screened energy equities", "keywords": ["oil", "crude", "wti", "petroleum", "energy", "commodity"]},
+    "BZ=F": {"name": "Brent Crude Oil Futures", "exchange": "ICE", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical oil or Shariah-screened energy equities", "keywords": ["brent", "oil", "crude", "energy", "commodity"]},
+    "NG=F": {"name": "Natural Gas Futures", "exchange": "NYMEX", "industry": "Energy Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Shariah-screened natural gas producers", "keywords": ["natural gas", "gas", "natgas", "energy", "commodity"]},
+    "ZC=F": {"name": "Corn Futures", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical grain or Salam contracts", "keywords": ["corn", "grain", "agriculture", "commodity"]},
+    "ZW=F": {"name": "Wheat Futures", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical grain or Salam contracts", "keywords": ["wheat", "grain", "agriculture", "commodity"]},
+    "ZS=F": {"name": "Soybean Futures", "exchange": "CBOT", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical soybeans or Salam contracts", "keywords": ["soybean", "soy", "grain", "agriculture", "commodity"]},
+    "KC=F": {"name": "Coffee Futures", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical coffee", "keywords": ["coffee", "agriculture", "commodity"]},
+    "SB=F": {"name": "Sugar #11 Futures", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical sugar", "keywords": ["sugar", "agriculture", "commodity"]},
+    "CC=F": {"name": "Cocoa Futures", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical cocoa", "keywords": ["cocoa", "agriculture", "commodity"]},
+    "CT=F": {"name": "Cotton Futures", "exchange": "ICE", "industry": "Agricultural Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical cotton", "keywords": ["cotton", "agriculture", "commodity"]},
+    "LE=F": {"name": "Live Cattle Futures", "exchange": "CME", "industry": "Livestock Commodities", "underlying_halal": True, "ribawi": False, "alternatives": "Spot physical livestock", "keywords": ["cattle", "livestock", "commodity"]},
+    "HE=F": {"name": "Lean Hogs Futures", "exchange": "CME", "industry": "Livestock Commodities", "underlying_halal": False, "ribawi": False, "alternatives": "None — underlying swine/pork is strictly prohibited (Haram)", "keywords": ["hogs", "pork", "swine", "livestock", "commodity"]},
+}
+
+
+def _is_commodity_symbol(sym: str) -> bool:
+    s = (sym or "").strip().upper()
+    return s in COMMODITY_CATALOG or s.endswith("=F")
+
+
+def _search_commodities(query: str, limit: int = 8) -> List[Dict[str, Any]]:
+    q = (query or "").strip().lower()
+    if not q:
+        return []
+    hits: List[Dict[str, Any]] = []
+    for sym, meta in COMMODITY_CATALOG.items():
+        sym_l = sym.lower()
+        name_l = meta["name"].lower()
+        ind_l = meta["industry"].lower()
+        kws = meta.get("keywords") or []
+        if q in sym_l or q in name_l or q in ind_l or any(q in k for k in kws):
+            hits.append({
+                "ticker": sym,
+                "name": meta["name"],
+                "exchange": meta["exchange"],
+                "asset_type": "COMMODITY",
+            })
+            if len(hits) >= limit:
+                break
+    return hits
 
 
 _LOCAL_DEV_PORTS = (8000, 3000)
@@ -1281,11 +1329,13 @@ def _yf_search_sync(query: str, limit: int = 10) -> List[Dict[str, Any]]:
             sym = (q.get("symbol") or "").upper()
             if not sym:
                 continue
+            qtype = str(q.get("quoteType") or "").upper()
+            atype = "COMMODITY" if (qtype == "FUTURE" or _is_commodity_symbol(sym)) else ("ETF" if qtype == "ETF" else "CS")
             out.append({
                 "ticker": sym,
                 "name": q.get("longname") or q.get("shortname") or sym,
                 "exchange": q.get("exchange") or "US",
-                "asset_type": "ETF" if q.get("quoteType") == "ETF" else "CS",
+                "asset_type": atype,
             })
         return out
     except Exception as exc:
@@ -2455,12 +2505,93 @@ async def health_tickerbot():
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
+async def _yahoo_v8_chart_fallback(sym: str, tf: str = "1Y") -> Dict[str, Any]:
+    """Lightweight direct Yahoo v8 chart JSON fetch for commodities/futures & fallback charts."""
+    cfg = {
+        "1D": ("1d", "5m"),
+        "5D": ("5d", "15m"),
+        "1M": ("1mo", "1d"),
+        "6M": ("6mo", "1d"),
+        "YTD": ("ytd", "1d"),
+        "1Y": ("1y", "1d"),
+        "5Y": ("5y", "1wk"),
+    }
+    rng, interval = cfg.get(tf, ("1y", "1d"))
+    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            url = f"https://{host}/v8/finance/chart/{quote_plus(sym)}"
+            async with httpx.AsyncClient(timeout=7.0, headers=headers) as client:
+                resp = await client.get(url, params={"range": rng, "interval": interval})
+            if resp.status_code != 200:
+                continue
+            payload = resp.json() or {}
+            res_list = ((payload.get("chart") or {}).get("result")) or []
+            if not res_list:
+                continue
+            r0 = res_list[0]
+            meta = r0.get("meta") or {}
+            timestamps = r0.get("timestamp") or []
+            ind = ((r0.get("indicators") or {}).get("quote") or [{}])[0]
+            opens = ind.get("open") or []
+            highs = ind.get("high") or []
+            lows = ind.get("low") or []
+            closes = ind.get("close") or []
+            vols = ind.get("volume") or []
+            bars: List[Dict[str, Any]] = []
+            fmt = "%Y-%m-%d %H:%M" if interval in ("5m", "15m") else "%Y-%m-%d"
+            for i, ts in enumerate(timestamps):
+                c_val = _safe_float(closes[i]) if i < len(closes) else None
+                if c_val is None:
+                    continue
+                dt_str = datetime.datetime.fromtimestamp(int(ts), tz=datetime.timezone.utc).strftime(fmt)
+                bars.append({
+                    "t": dt_str,
+                    "o": _safe_float(opens[i]) if i < len(opens) and _safe_float(opens[i]) is not None else c_val,
+                    "h": _safe_float(highs[i]) if i < len(highs) and _safe_float(highs[i]) is not None else c_val,
+                    "l": _safe_float(lows[i]) if i < len(lows) and _safe_float(lows[i]) is not None else c_val,
+                    "c": c_val,
+                    "v": _safe_float(vols[i]) if i < len(vols) and _safe_float(vols[i]) is not None else 0,
+                })
+            px = _safe_float(meta.get("regularMarketPrice")) or (bars[-1]["c"] if bars else None)
+            prev = _safe_float(meta.get("chartPreviousClose")) or _safe_float(meta.get("previousClose")) or (bars[-2]["c"] if len(bars) >= 2 else px)
+            chg = (px - prev) if (px is not None and prev is not None) else None
+            chg_pct = ((chg / prev) * 100.0) if (chg is not None and prev) else None
+            return {
+                "company_name": meta.get("longName") or meta.get("shortName"),
+                "exchange": meta.get("fullExchangeName") or meta.get("exchangeName"),
+                "price": px,
+                "previous_close": prev,
+                "open": _safe_float(meta.get("regularMarketOpen")) or (bars[-1]["o"] if bars else None),
+                "day_low": _safe_float(meta.get("regularMarketDayLow")) or (bars[-1]["l"] if bars else None),
+                "day_high": _safe_float(meta.get("regularMarketDayHigh")) or (bars[-1]["h"] if bars else None),
+                "fifty_two_week_low": _safe_float(meta.get("fiftyTwoWeekLow")) or (min(b["l"] for b in bars) if bars else None),
+                "fifty_two_week_high": _safe_float(meta.get("fiftyTwoWeekHigh")) or (max(b["h"] for b in bars) if bars else None),
+                "volume": _safe_float(meta.get("regularMarketVolume")) or (bars[-1]["v"] if bars else None),
+                "day_change": chg,
+                "change_1d_pct": chg_pct,
+                "bars": bars,
+            }
+        except Exception as exc:
+            logger.warning("Yahoo v8 chart fallback failed on %s for %s: %s", host, sym, exc)
+    return {}
+
+
 @app.get("/api/search")
 async def search_stocks(q: str = Query(..., min_length=1)):
+    comm_hits = _search_commodities(q)
     try:
-        return {"results": await tb.search_tickers(q)}
-    except TickerbotError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        eq_hits = await tb.search_tickers(q)
+    except TickerbotError:
+        eq_hits = []
+    seen = set()
+    merged: List[Dict[str, Any]] = []
+    for item in comm_hits + (eq_hits or []):
+        t = str(item.get("ticker") or "").upper()
+        if t and t not in seen:
+            seen.add(t)
+            merged.append(item)
+    return {"results": merged[:15]}
 
 
 @app.get("/api/discovery")
@@ -2487,13 +2618,18 @@ async def stock_chart(ticker: str, tf: str = Query("1Y", pattern="^(1D|5D|1M|6M|
     cached = _CHART_MEM_CACHE.get(cache_key)
     if cached and (time.time() - cached[0]) < ttl:
         return {"ticker": sym, "tf": tf, "bars": cached[1]}
-    bars = await _alpaca_chart_bars(sym, tf)
+    bars: List[Dict[str, Any]] = []
+    if not _is_commodity_symbol(sym):
+        bars = await _alpaca_chart_bars(sym, tf)
     if not bars:
         try:
             bars = await asyncio.wait_for(asyncio.to_thread(_yf_chart_bars, sym, tf), timeout=6.0)
         except Exception as exc:
             logger.warning("yfinance chart fallback timed out/failed for %s (%s): %s", sym, tf, exc)
             bars = []
+    if not bars:
+        yv8 = await _yahoo_v8_chart_fallback(sym, tf)
+        bars = yv8.get("bars") or []
     if bars:
         if len(_CHART_MEM_CACHE) >= 500:
             oldest_key = min(_CHART_MEM_CACHE, key=lambda k: _CHART_MEM_CACHE[k][0])
@@ -2734,6 +2870,115 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
             tb_row = await tb.get_ticker(sym)
         except TickerbotError:
             tb_row = {}
+
+    # Dedicated fast path for exchange-traded commodity futures (e.g. GC=F, SI=F, CL=F)
+    if _is_commodity_symbol(sym):
+        if not quote_cached or quote_data.get("price") is None or (not skip_chart and not quote_data.get("bars")):
+            seed_q = dict(quote_data or {})
+            try:
+                yf_q = await asyncio.wait_for(asyncio.to_thread(_yf_fetch_quote_and_36m, sym, False), timeout=6.0)
+                for k, v in (yf_q or {}).items():
+                    if v is not None and (seed_q.get(k) is None or (k == "bars" and not seed_q.get("bars"))):
+                        seed_q[k] = v
+            except Exception as exc:
+                logger.warning("yfinance commodity fetch failed for %s: %s", sym, exc)
+            if seed_q.get("price") is None or (not skip_chart and not seed_q.get("bars")):
+                yv8 = await _yahoo_v8_chart_fallback(sym, "1Y")
+                for k, v in (yv8 or {}).items():
+                    if v is not None and (seed_q.get(k) is None or (k == "bars" and not seed_q.get("bars"))):
+                        seed_q[k] = v
+            quote_data = seed_q
+            if quote_data.get("price") is not None or quote_data.get("bars"):
+                save_cached_quote(sym, quote_data)
+
+        meta = COMMODITY_CATALOG.get(sym)
+        if not meta and quote_data.get("price") is None and not quote_data.get("company_name"):
+            raise HTTPException(status_code=404, detail=f"Commodity symbol {sym} not found on Yahoo Finance")
+        c_name = (meta or {}).get("name") or quote_data.get("company_name") or f"{sym} Futures"
+        c_exch = (meta or {}).get("exchange") or quote_data.get("exchange") or "FUTURES"
+        c_ind = (meta or {}).get("industry") or "Commodity Futures"
+        underlying_halal = (meta or {}).get("underlying_halal", True)
+        is_ribawi = (meta or {}).get("ribawi", False)
+        alts = (meta or {}).get("alternatives") or "Spot physical delivery or 100% physically-backed Shariah-compliant funds"
+        if underlying_halal:
+            ribawi_note = " As a Ribawi precious metal (AAOIFI Standard 57), ownership must be spot and hand-to-hand (no deferred settlement)." if is_ribawi else ""
+            c_desc = (
+                f"{c_name} ({sym}) is an exchange-traded commodity futures contract on {c_exch}. "
+                f"While the underlying physical commodity is permissible (Halal),{ribawi_note} standard futures contracts involve deferred settlement of both countervalues (Bay' al-Kali bil-Kali) and margin leverage, making the futures contract itself non-compliant under AAOIFI Standards 20 & 57. "
+                f"Shariah-aligned alternatives: {alts}."
+            )
+            prohibited_svcs = [{
+                "tier": "Tier 1",
+                "rule": "Rule 1.1 / AAOIFI Std 20 & 57",
+                "category": "Conventional Commodity Futures Contract",
+                "severity": "HARD_FAIL",
+                "detail": f"Deferred-settlement derivatives contract (Bay' al-Kali bil-Kali). Underlying physical commodity is Halal; consider {alts}.",
+            }]
+        else:
+            c_desc = (
+                f"{c_name} ({sym}) is an exchange-traded commodity futures contract on {c_exch}. "
+                f"Both the underlying commodity (swine/pork) and the conventional futures contract structure are strictly prohibited (Haram) under AAOIFI Shariah Standards."
+            )
+            prohibited_svcs = [{
+                "tier": "Tier 1",
+                "rule": "Rule 1.2 / AAOIFI Std 20",
+                "category": "Prohibited Commodity & Futures Contract",
+                "severity": "HARD_FAIL",
+                "detail": "Both the underlying asset (swine/pork) and the deferred futures contract are strictly prohibited (0% tolerance).",
+            }]
+        audit_data = {
+            "ticker": sym,
+            "company_name": c_name,
+            "exchange": c_exch,
+            "cik": None,
+            "asset_type": "COMMODITY",
+            "sector": "Commodities",
+            "industry": c_ind,
+            "sic_code": None,
+            "sic_description": "Exchange-Traded Commodity Futures",
+            "description": c_desc,
+            "media_content_flag": None,
+            "prohibited_services": prohibited_svcs,
+            "total_revenue": None,
+            "interest_income": 0.0,
+            "total_debt": None,
+            "total_assets": None,
+            "operating_leases_excluded": 0.0,
+            "cash_and_marketable": None,
+            "shares_outstanding": None,
+            "dividend_ttm": None,
+            "sipri_match": False,
+            "kinetic_dod_usd": 0.0,
+            "dod_awards_usd": 0.0,
+            "dod_ratio_pct": 0.0,
+            "pac_disbursements_4yr_usd": 0.0,
+            "pac_matched_entity": None,
+            "pac_api_checked": False,
+            "lda_flag": False,
+            "lda_matched_entity": None,
+            "lda_api_checked": False,
+            "geopolitical_flag": None,
+            "etf_holdings": None,
+            "quarter": _current_quarter_key(),
+        }
+        return {
+            **audit_data,
+            "price": quote_data.get("price"),
+            "previous_close": quote_data.get("previous_close"),
+            "open": quote_data.get("open"),
+            "day_low": quote_data.get("day_low"),
+            "day_high": quote_data.get("day_high"),
+            "fifty_two_week_low": quote_data.get("fifty_two_week_low"),
+            "fifty_two_week_high": quote_data.get("fifty_two_week_high"),
+            "volume": quote_data.get("volume"),
+            "day_change": quote_data.get("day_change"),
+            "change_1d_pct": quote_data.get("change_1d_pct"),
+            "market_cap_pit": None,
+            "market_cap_36m": None,
+            "bars": quote_data.get("bars") or [],
+            "quote_cached": quote_cached,
+            "from_cache": False,
+        }
 
     has_official_keys = bool((ALPACA_API_KEY and ALPACA_API_SECRET) or FINNHUB_API_KEY)
     yf_called = False
@@ -5550,7 +5795,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function parseAuditmalUrl() {
-      const pathMatch = (window.location.pathname || '').match(/^\/stock\/([A-Za-z0-9.\-^]{1,15})\/?$/);
+      const pathMatch = (window.location.pathname || '').match(/^\/stock\/([A-Za-z0-9.\-^=%]{1,24})\/?$/);
       const params = new URLSearchParams(window.location.search || '');
       const rawTicker = (pathMatch ? decodeURIComponent(pathMatch[1]) : (params.get('ticker') || '')).trim().toUpperCase();
       const rawMode = (params.get('mode') || '').trim().toUpperCase();
@@ -7297,7 +7542,7 @@ HTML_PAGE = """<!DOCTYPE html>
                             onFocus={() => setIsSearchOpen(true)}
                             onChange={(e) => { setSearchQuery(e.target.value); setIsSearchOpen(true); }}
                             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleSelectTicker(searchResults[0]?.ticker || searchQuery); } }}
-                            placeholder="Search any stock or ETF (AAPL, COST, TSM, NVDA, SPY)..."
+                            placeholder="Search any stock, ETF, or commodity (AAPL, TSM, SPY, GC=F)..."
                             className="w-full pl-12 pr-20 py-4 rounded-2xl bg-[#080B09]/95 border border-[#D4AF37]/45 text-base text-white placeholder-emerald-100/50 focus:outline-none focus:border-[#D4AF37] shadow-[0_10px_30px_rgba(0,0,0,0.45)]"
                           />
                           <span className="absolute right-4 text-xs font-tabular px-2.5 py-1 rounded bg-[#0F1612] border border-[#D4AF37]/35 text-[#F3DC8B]">⌘K</span>
@@ -7577,6 +7822,7 @@ HTML_PAGE = """<!DOCTYPE html>
                               <span className="font-tabular px-2.5 py-0.5 rounded-md bg-gradient-to-r from-[#064E3B] to-[#0F766E] border border-teal-400/45 text-white text-sm font-bold">{activeStock.ticker}</span>
                               <span className="text-xs font-tabular text-teal-200/80">{activeStock.exchange}</span>
                               {activeStock.assetType === 'ETF' && <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/45">ETF</span>}
+                              {activeStock.assetType === 'COMMODITY' && <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/45">COMMODITY</span>}
                               <button type="button" onClick={() => toggleWatchlist(activeStock, activeEval)} className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors ${isWatched(activeStock.ticker) ? 'bg-[#D4AF37]/20 border-[#D4AF37]/75 text-[#F3DC8B]' : 'bg-[#081210]/85 hover:bg-[#064E3B]/55 border-teal-800/70 hover:border-[#D4AF37]/50 text-teal-100'}`} title={isWatched(activeStock.ticker) ? 'Remove from Watchlist' : 'Add to Watchlist'}>
                                 <svg className="w-3 h-3 text-[#D4AF37]" fill={isWatched(activeStock.ticker) ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg>
                                 <span>{isWatched(activeStock.ticker) ? 'Watching' : 'Watch'}</span>
