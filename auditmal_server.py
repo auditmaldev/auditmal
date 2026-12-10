@@ -270,6 +270,18 @@ def init_user_db() -> None:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_ticker ON data_reports(ticker)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_usage (
+                    id BIGSERIAL PRIMARY KEY,
+                    quota_key TEXT NOT NULL,
+                    day_key TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    created_at DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_usage_key_day ON chat_usage(quota_key, day_key)")
         return
 
     with user_db_conn() as conn:
@@ -354,6 +366,18 @@ def init_user_db() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_ticker ON data_reports(ticker)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                quota_key TEXT NOT NULL,
+                day_key TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_usage_key_day ON chat_usage(quota_key, day_key)")
 
 
 def get_cached_quote(ticker: str, ttl_sec: int = 60) -> Optional[Dict[str, Any]]:
@@ -2795,6 +2819,227 @@ async def generate_analyst_review(
     return _deterministic_review_dict(req, provider="AUDITMAL ENGINE")
 
 
+ASK_FREE_DAILY_LIMIT = max(1, int(os.getenv("ASK_FREE_DAILY_LIMIT", "3")))
+
+
+class AskRequest(BaseModel):
+    ticker: str
+    policy_mode: str = "STRICT"
+    question: str
+    history: List[Dict[str, str]] = []
+
+
+def _ask_quota_key(request: Request) -> str:
+    user = _resolve_user_from_request(request)
+    if user:
+        return f"user:{user['id']}"
+    return f"ip:{_get_client_ip(request)}"
+
+
+def _ask_day_key() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def _get_ask_quota(request: Request) -> Dict[str, Any]:
+    qkey = _ask_quota_key(request)
+    dkey = _ask_day_key()
+    used = 0
+    try:
+        with user_db_conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM chat_usage WHERE quota_key = ? AND day_key = ?",
+                (qkey, dkey),
+            ).fetchone()
+            used = int(row[0]) if row else 0
+    except Exception as exc:
+        logger.warning("chat_usage quota read failed: %s", exc)
+    remaining = max(0, ASK_FREE_DAILY_LIMIT - used)
+    return {"limit": ASK_FREE_DAILY_LIMIT, "used": used, "remaining": remaining, "plan": "FREE"}
+
+
+def _record_ask_usage(request: Request, ticker: str) -> Dict[str, Any]:
+    qkey = _ask_quota_key(request)
+    dkey = _ask_day_key()
+    try:
+        with user_db_conn() as conn:
+            conn.execute(
+                "INSERT INTO chat_usage (quota_key, day_key, ticker, created_at) VALUES (?, ?, ?, ?)",
+                (qkey, dkey, ticker, time.time()),
+            )
+    except Exception as exc:
+        logger.warning("chat_usage insert failed: %s", exc)
+    return _get_ask_quota(request)
+
+
+def _deterministic_ask_reply(ctx: Dict[str, Any], question: str) -> str:
+    sym = ctx.get("ticker", "")
+    name = ctx.get("company_name") or sym
+    mode = ctx.get("policy_mode", "STRICT")
+    imp = ctx.get("impure_revenue_pct")
+    debt = ctx.get("debt_ratio_pct")
+    cash = ctx.get("cash_ratio_pct")
+    dod = ctx.get("dod_ratio_pct")
+    pac = ctx.get("pac_disbursements_4yr_usd") or 0.0
+    geo = ctx.get("geopolitical_reason")
+    q_low = (question or "").lower()
+    if "tathir" in q_low or "purif" in q_low or "dividend" in q_low:
+        ratio = float(imp or 0.0)
+        per_1k = round(1000.0 * (ratio / 100.0), 2)
+        return (
+            f"{name} ({sym}) currently shows an audited impure/interest revenue ratio of {ratio:.2f}% (cap: <5.00%). "
+            f"Under the Dividend-Proportional Tathir formula (Dividends × Impure Revenue %), $1,000 in annual dividends "
+            f"requires donating ${per_1k:.2f} to charity to cleanse the impure portion."
+        )
+    parts = [
+        f"In {mode} Mode, {name} ({sym}) reports {float(imp or 0.0):.2f}% impure/interest revenue (cap <5.00%), "
+        f"{float(debt or 0.0):.2f}% interest-bearing debt to 36-month average market cap (cap <30.00%, excluding ASC 842 operating leases), "
+        f"and {float(cash or 0.0):.2f}% cash/marketable securities ratio (cap <30.00%)."
+    ]
+    parts.append(
+        f"On Tier 3 ethics, dual-use DoD contracts stand at {float(dod or 0.0):.2f}% of revenue (cap <1.00%), "
+        f"4-year flagged PAC disbursements are ${float(pac):,.0f}, and SIPRI Top 100 match is {'Yes' if ctx.get('sipri_match') else 'No'}."
+    )
+    if geo:
+        parts.append(f"Geopolitical / Rule 3.1c note: {geo}")
+    return " ".join(parts)
+
+
+@app.get("/api/ask/quota")
+async def ask_auditmal_quota(request: Request):
+    return _get_ask_quota(request)
+
+
+@app.post("/api/ask")
+async def ask_auditmal_chat(
+    req: AskRequest,
+    request: Request,
+    _: None = Depends(verify_csrf),
+):
+    sym = _validate_ticker(req.ticker)
+    policy_mode = "STANDARD" if str(req.policy_mode or "").upper() == "STANDARD" else "STRICT"
+    question = (req.question or "").strip()[:500]
+    if len(question) < 2:
+        raise HTTPException(status_code=400, detail="Please enter a question (at least 2 characters).")
+
+    quota = _get_ask_quota(request)
+    if quota["remaining"] <= 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily free preview limit reached ({quota['limit']}/{quota['limit']}). AuditMAL Pro unlocks unlimited analyst Q&A.",
+        )
+
+    try:
+        auth_stock = await audit_stock(sym, refresh=False, skip_chart=True)
+    except Exception:
+        auth_stock = {}
+
+    t1 = auth_stock.get("tier1") if isinstance(auth_stock.get("tier1"), dict) else {}
+    t2 = auth_stock.get("tier2") if isinstance(auth_stock.get("tier2"), dict) else {}
+    t3 = auth_stock.get("tier3") if isinstance(auth_stock.get("tier3"), dict) else {}
+    geo_obj = t3.get("geopoliticalFlag") if isinstance(t3.get("geopoliticalFlag"), dict) else {}
+
+    compact_ctx = {
+        "ticker": sym,
+        "company_name": str(auth_stock.get("name") or auth_stock.get("company_name") or sym)[:160],
+        "sector": str(auth_stock.get("sector") or "")[:100],
+        "industry": str(auth_stock.get("industry") or "")[:100],
+        "policy_mode": policy_mode,
+        "price": auth_stock.get("price"),
+        "quarter": auth_stock.get("quarter"),
+        "impure_revenue_pct": t1.get("impureRevenueRatioPct", auth_stock.get("tier1_impure_revenue_pct")),
+        "debt_ratio_pct": t2.get("debtRatio36mPct", auth_stock.get("tier2_debt_ratio_pct")),
+        "cash_ratio_pct": t2.get("cashRatio36mPct", auth_stock.get("tier2_cash_ratio_pct")),
+        "operating_leases_excluded_usd": t2.get("operatingLeaseLiabilityUsd"),
+        "dod_ratio_pct": t3.get("dodRatioPct", auth_stock.get("tier3_dod_ratio_pct")),
+        "sipri_match": bool(t3.get("sipriMatch", auth_stock.get("sipri_match", False))),
+        "kinetic_dod_usd": t3.get("kineticDodUsd", auth_stock.get("kinetic_dod_usd", 0.0)),
+        "pac_disbursements_4yr_usd": t3.get("pacDisbursements4yrUsd", auth_stock.get("pac_disbursements_4yr_usd", 0.0)),
+        "lda_flag": bool(t3.get("ldaFlag", auth_stock.get("lda_flag", False))),
+        "geopolitical_reason": str(geo_obj.get("summary") or auth_stock.get("geopolitical_reason") or "")[:320] or None,
+        "strict_only_flag": bool(geo_obj.get("strictOnly", False)),
+        "description": str(auth_stock.get("description") or "")[:550],
+    }
+
+    history_lines = []
+    for turn in (req.history or [])[-6:]:
+        if not isinstance(turn, dict):
+            continue
+        role = "User" if str(turn.get("role", "")).lower() == "user" else "AuditMAL"
+        txt = str(turn.get("text") or "").strip()[:400]
+        if txt:
+            history_lines.append(f"{role}: {txt}")
+    history_block = "\n".join(history_lines)
+
+    prompt = (
+        "You are Ask AuditMAL, a grounded Shariah & Ethical Equity Screening analyst speaking directly with an investor about ONE audited stock.\n"
+        "Rules:\n"
+        "1. Ground every metric, ratio, dollar figure, and compliance status strictly in the authoritative DATA below and AuditMAL Whitepaper v2.0 (Tier 1 <5% impure revenue, Tier 2 <30% debt & cash vs 36M avg market cap excluding ASC 842 operating leases as Ijarah, Tier 3 0% SIPRI/kinetic/PAC/occupation surveillance & <1% dual-use DoD, Strict Mode Rule 3.1c sovereign R&D >=10% or >$100M capex, Tathir = Dividends * Impure Revenue %).\n"
+        "2. Never fabricate numbers or cite unverified filings. If a figure is null or missing, state that plainly.\n"
+        "3. Explain ratios, hard gates, and purification math clearly in concise, everyday English (3–5 sentences or short bullets).\n"
+        "4. Never give buy/sell investment advice or issue a personal religious fatwa.\n\n"
+        f"AUTHORITATIVE DATA:\n{json.dumps(compact_ctx)}\n\n"
+        + (f"RECENT CONVERSATION:\n{history_block}\n\n" if history_block else "")
+        + f"USER QUESTION: {question}\n\nANSWER:"
+    )
+
+    answer_text = None
+    used_provider = "AUDITMAL ENGINE"
+    provider_choice = _resolve_ai_provider()
+
+    if provider_choice == "gemini" and GEMINI_API_KEY:
+        deprecated_models = {"gemini-2.5-flash", "gemini-2.5-flash-lite"}
+        model_candidates = []
+        for m in (GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash"):
+            if m and m not in deprecated_models and m not in model_candidates:
+                model_candidates.append(m)
+        for model_name in model_candidates:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                async with httpx.AsyncClient(timeout=20.0) as client:
+                    resp = await client.post(
+                        url,
+                        headers={"x-goog-api-key": GEMINI_API_KEY},
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"temperature": 0.25, "maxOutputTokens": 450},
+                        },
+                    )
+                if resp.status_code == 200:
+                    cands = resp.json().get("candidates") or []
+                    if cands:
+                        answer_text = cands[0]["content"]["parts"][0]["text"].strip()
+                        used_provider = f"GEMINI ({model_name})"
+                        break
+            except Exception as exc:
+                logger.warning("Ask AuditMAL Gemini %s failed: %s", model_name, exc)
+
+    if not answer_text and (provider_choice == "ollama" or not GEMINI_API_KEY):
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(
+                    OLLAMA_URL,
+                    json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False},
+                )
+            if resp.status_code == 200:
+                answer_text = (resp.json().get("response") or "").strip()
+                if answer_text:
+                    used_provider = f"OLLAMA ({OLLAMA_MODEL})"
+        except Exception as exc:
+            logger.info("Ask AuditMAL Ollama unavailable (%s); using grounded fallback.", exc)
+
+    if not answer_text:
+        answer_text = _deterministic_ask_reply(compact_ctx, question)
+
+    updated_quota = _record_ask_usage(request, sym)
+    return {
+        "answer": answer_text,
+        "provider": used_provider,
+        "ticker": sym,
+        "policy_mode": policy_mode,
+        "quota": updated_quota,
+    }
+
+
 
 # ---------------------------------------------------------------------------
 # Portfolio Holdings Tracking, Live P&L & Combined Tathir Purification
@@ -4807,6 +5052,72 @@ HTML_PAGE = """<!DOCTYPE html>
         setReportNote('');
         setReportModalOpen(true);
       }, []);
+      const [askOpen, setAskOpen] = useState(false);
+      const [askTicker, setAskTicker] = useState('');
+      const [askMessages, setAskMessages] = useState([]);
+      const [askInput, setAskInput] = useState('');
+      const [askBusy, setAskBusy] = useState(false);
+      const [askError, setAskError] = useState(null);
+      const [askQuota, setAskQuota] = useState({ limit: 3, used: 0, remaining: 3, plan: 'FREE' });
+      const askEndRef = useRef(null);
+      const refreshAskQuota = useCallback(async () => {
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/ask/quota`, {}, 8000);
+          if (r.ok) {
+            const q = await r.json();
+            if (q && typeof q.limit === 'number') setAskQuota(q);
+          }
+        } catch (_) {}
+      }, []);
+      const openAskDrawer = useCallback(() => {
+        if (selectedTicker !== askTicker) {
+          setAskTicker(selectedTicker);
+          setAskMessages([]);
+          setAskError(null);
+        }
+        setAskOpen(true);
+        refreshAskQuota();
+      }, [selectedTicker, askTicker, refreshAskQuota]);
+      useEffect(() => {
+        if (askOpen && askEndRef.current) {
+          askEndRef.current.scrollIntoView({ behavior: 'smooth' });
+        }
+      }, [askMessages, askBusy, askOpen]);
+      const sendAskQuestion = async (overrideText) => {
+        const qText = (typeof overrideText === 'string' ? overrideText : askInput).trim();
+        if (!qText || askBusy) return;
+        setAskError(null);
+        const nextHistory = [...askMessages, { role: 'user', text: qText }];
+        setAskMessages(nextHistory);
+        if (typeof overrideText !== 'string') setAskInput('');
+        setAskBusy(true);
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/ask`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ticker: selectedTicker,
+              policy_mode: policyMode,
+              question: qText,
+              history: askMessages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
+            }),
+          }, 25000);
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            if (r.status === 429) {
+              setAskQuota((prev) => ({ ...prev, used: prev.limit, remaining: 0 }));
+            }
+            setAskError(j.detail || 'Could not reach Ask AuditMAL right now.');
+          } else {
+            setAskMessages((prev) => [...prev, { role: 'assistant', text: j.answer || '', provider: j.provider || 'AUDITMAL' }]);
+            if (j.quota) setAskQuota(j.quota);
+          }
+        } catch (_) {
+          setAskError('Network timeout. Please try again.');
+        } finally {
+          setAskBusy(false);
+        }
+      };
       const handleSubmitReport = async (e) => {
         e.preventDefault();
         setReportFeedback(null);
@@ -6017,6 +6328,120 @@ HTML_PAGE = """<!DOCTYPE html>
             </div>
           )}
 
+          {askOpen && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-end" onClick={() => setAskOpen(false)}>
+              <div className="anim-fade w-full max-w-lg h-full bg-[#0B110E] border-l border-[#D4AF37]/45 shadow-2xl flex flex-col" onClick={(e) => e.stopPropagation()}>
+                <div className="px-6 py-5 border-b border-emerald-900/60 flex items-start justify-between gap-3 shrink-0">
+                  <div>
+                    <div className="flex items-center gap-2 text-[10px] font-tabular uppercase tracking-[0.18em] text-[#E9CE73]">
+                      <span>✦ Ask AuditMAL Analyst</span>
+                      <span className="px-2 py-0.5 rounded-full bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-[#F3DC8B]">PRO PREVIEW</span>
+                    </div>
+                    <h2 className="font-luxury text-2xl font-bold text-[#F7F2E2] mt-1">
+                      {activeStock.ticker} <span className="text-sm font-sans font-normal text-emerald-200/65">({policyMode} Mode)</span>
+                    </h2>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className={`font-tabular text-[11px] px-2.5 py-1 rounded-full border ${askQuota.remaining > 0 ? 'bg-[#064E3B]/50 border-[#10B981]/40 text-emerald-200' : 'bg-amber-950/60 border-[#D4AF37]/50 text-[#F3DC8B]'}`}>
+                      {askQuota.remaining}/{askQuota.limit} Free Today
+                    </span>
+                    <button type="button" onClick={() => setAskOpen(false)} className="px-3 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold text-xs">✕</button>
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4 text-sm">
+                  {askMessages.length === 0 && (
+                    <div className="space-y-4">
+                      <div className="p-4 rounded-2xl bg-[#0F1612] border border-emerald-900/60 text-xs text-emerald-100/80 leading-relaxed">
+                        Ask anything about <strong className="text-white">{activeStock.name || activeStock.ticker}</strong>. Answers are grounded directly in this stock&apos;s live SEC EDGAR XBRL ratios, OpenFEC/LDA receipts, and Whitepaper v2.0.
+                      </div>
+                      <div className="space-y-2">
+                        <div className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/55">Suggested Questions</div>
+                        {[
+                          `Why did ${activeStock.ticker} get this ${policyMode} verdict?`,
+                          `Explain ${activeStock.ticker}'s debt, cash & ASC 842 lease ratios.`,
+                          `How much Tathir do I owe on $1,000 of ${activeStock.ticker} dividends?`,
+                          `What is ${activeStock.ticker}'s Tier 3 defense, PAC & Rule 3.1c status?`,
+                        ].map((promptTxt) => (
+                          <button
+                            key={promptTxt}
+                            type="button"
+                            disabled={askBusy || askQuota.remaining <= 0}
+                            onClick={() => sendAskQuestion(promptTxt)}
+                            className="w-full text-left px-4 py-3 rounded-xl bg-[#080B09] hover:bg-[#064E3B]/35 border border-emerald-900/70 hover:border-[#D4AF37]/50 text-xs text-emerald-100 transition-colors disabled:opacity-50"
+                          >
+                            {promptTxt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {askMessages.map((msg, idx) => (
+                    <div key={idx} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                      <div className={`max-w-[88%] rounded-2xl px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap ${msg.role === 'user' ? 'bg-[#064E3B] text-white border border-[#10B981]/40' : 'bg-[#0F1612] text-emerald-50 border border-emerald-900/70'}`}>
+                        {msg.text}
+                      </div>
+                      {msg.provider && (
+                        <span className="font-tabular text-[9px] text-emerald-200/45 mt-1 px-1">Grounded via {msg.provider}</span>
+                      )}
+                    </div>
+                  ))}
+
+                  {askBusy && (
+                    <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-[#0F1612] border border-emerald-900/70 text-xs text-[#E9CE73]">
+                      <span className="w-2 h-2 rounded-full bg-[#D4AF37] animate-pulse" />
+                      Analyzing {activeStock.ticker} audit receipts...
+                    </div>
+                  )}
+
+                  {askError && (
+                    <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/45 rounded-xl px-4 py-3">
+                      {askError}
+                    </div>
+                  )}
+
+                  {askQuota.remaining <= 0 && (
+                    <div className="obsidian-card-gold rounded-2xl p-4 space-y-2 text-xs">
+                      <div className="font-tabular text-[10px] uppercase tracking-wider text-[#F3DC8B]">AuditMAL Pro • Coming Soon</div>
+                      <p className="text-emerald-100/85 leading-relaxed">
+                        You&apos;ve used all {askQuota.limit} free Ask AuditMAL questions for today. <strong className="text-white">AuditMAL Pro</strong> will unlock unlimited stock analyst chat, portfolio-wide Tathir Q&amp;A, and downloadable PDF audit reports.
+                      </p>
+                    </div>
+                  )}
+                  <div ref={askEndRef} />
+                </div>
+
+                <form
+                  onSubmit={(e) => { e.preventDefault(); sendAskQuestion(); }}
+                  className="p-4 border-t border-emerald-900/60 bg-[#080B09] space-y-2.5 shrink-0"
+                >
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={askInput}
+                      onChange={(e) => setAskInput(e.target.value)}
+                      disabled={askBusy || askQuota.remaining <= 0}
+                      maxLength={500}
+                      placeholder={askQuota.remaining <= 0 ? 'Daily free limit reached (resets 00:00 UTC)' : `Ask about ${activeStock.ticker}'s ratios, PACs, or Tathir...`}
+                      className="flex-1 px-4 py-3 rounded-xl border border-emerald-900/80 bg-[#0F1612] text-sm text-white placeholder-emerald-100/40 focus:outline-none focus:border-[#D4AF37] disabled:opacity-50"
+                    />
+                    <button
+                      type="submit"
+                      disabled={askBusy || askQuota.remaining <= 0 || askInput.trim().length < 2}
+                      className="px-5 py-3 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] text-sm font-bold transition-all disabled:opacity-50 shrink-0"
+                    >
+                      Ask →
+                    </button>
+                  </div>
+                  <div className="text-[10px] text-emerald-200/45 text-center">
+                    Grounded in live SEC/FEC/SIPRI receipts &amp; Whitepaper v2.0. Informational only — not financial advice or a fatwa.
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
           {onboardingOpen && (
             <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setOnboardingOpen(false)}>
               <div className="anim-fade w-full max-w-2xl bg-[#0B110E] border border-[#D4AF37]/45 rounded-3xl shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
@@ -6311,12 +6736,13 @@ HTML_PAGE = """<!DOCTYPE html>
               <div className="space-y-5 anim-fade">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <button onClick={goHome} className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#0F1612] border border-emerald-900/70 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"><UiIcon name="arrow-left" className="w-3.5 h-3.5 text-[#D4AF37]" /> Back to Overview</button>
-                  <div className="flex items-center gap-2 text-[11px] font-tabular">
-                    <span className="px-2.5 py-1 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-emerald-200/70">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
-                    <button onClick={() => toggleWatchlist(activeStock, activeEval)} className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-semibold transition-colors ${isWatched(activeStock.ticker) ? 'bg-[#D4AF37]/20 border-[#D4AF37]/75 text-[#F3DC8B]' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title={isWatched(activeStock.ticker) ? 'Remove from Watchlist' : 'Star to add to Watchlist'}><svg className="w-3.5 h-3.5 text-[#D4AF37]" fill={isWatched(activeStock.ticker) ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg> {isWatched(activeStock.ticker) ? 'Watching' : 'Watch'}</button>
-                    <button onClick={handleCopyShareLink} className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-semibold transition-colors ${copiedLink ? 'bg-[#064E3B]/75 border-[#10B981]/60 text-emerald-200' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title="Copy shareable link to this stock"><UiIcon name={copiedLink ? 'check' : 'external-link'} className="w-3.5 h-3.5 text-[#D4AF37]" /> {copiedLink ? 'Link Copied' : 'Share Link'}</button>
-                    <button onClick={openReportModal} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-amber-950/50 border border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100/85 hover:text-[#F3DC8B] font-semibold transition-colors" title="Flag a ratio, receipt, or verdict issue">⚑ Flag Data</button>
-                    <button onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors disabled:opacity-65" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} /> {isLoading ? 'Auditing...' : 'Re-Audit'}</button>
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-tabular">
+                    <span className="px-2.5 py-1.5 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-emerald-200/70">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
+                    <button onClick={openAskDrawer} className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 border border-[#D4AF37]/60 text-white font-semibold shadow-sm transition-all" title="Ask AuditMAL grounded questions about this stock"><span>✦</span> Ask AuditMAL</button>
+                    <button onClick={() => toggleWatchlist(activeStock, activeEval)} className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border font-semibold transition-colors ${isWatched(activeStock.ticker) ? 'bg-[#D4AF37]/20 border-[#D4AF37]/75 text-[#F3DC8B]' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title={isWatched(activeStock.ticker) ? 'Remove from Watchlist' : 'Star to add to Watchlist'}><svg className="w-3.5 h-3.5 text-[#D4AF37]" fill={isWatched(activeStock.ticker) ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg> {isWatched(activeStock.ticker) ? 'Watching' : 'Watch'}</button>
+                    <button onClick={handleCopyShareLink} className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border font-semibold transition-colors ${copiedLink ? 'bg-[#064E3B]/75 border-[#10B981]/60 text-emerald-200' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title="Copy shareable link to this stock"><UiIcon name={copiedLink ? 'check' : 'external-link'} className="w-3.5 h-3.5 text-[#D4AF37]" /> {copiedLink ? 'Link Copied' : 'Share Link'}</button>
+                    <button onClick={openReportModal} className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0F1612] hover:bg-amber-950/50 border border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100/85 hover:text-[#F3DC8B] font-semibold transition-colors" title="Flag a ratio, receipt, or verdict issue">⚑ Flag Data</button>
+                    <button onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors disabled:opacity-65" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} /> {isLoading ? 'Auditing...' : 'Re-Audit'}</button>
                   </div>
                 </div>
 
