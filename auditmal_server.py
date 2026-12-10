@@ -68,7 +68,31 @@ _IP_RATE_BUCKETS: Dict[Tuple[str, str], List[float]] = defaultdict(list)
 SESSION_COOKIE_NAME = "auditmal_session"
 CSRF_COOKIE_NAME = "auditmal_csrf"
 COOKIE_SECURE_ENV = os.getenv("COOKIE_SECURE", "").strip().lower()
-_AUTH_PEPPER_VALUE = os.getenv("AUTH_PEPPER", "").strip() or secrets.token_hex(32)
+
+
+def _resolve_stable_auth_pepper() -> str:
+    env_pepper = os.getenv("AUTH_PEPPER", "").strip()
+    if env_pepper:
+        return env_pepper
+    db_url = os.getenv("DATABASE_URL", "").strip()
+    if db_url:
+        # Stable across Render restarts/redeploys when AUTH_PEPPER is not explicitly configured
+        return hmac.new(b"auditmal-stable-pepper-v1", db_url.encode("utf-8"), hashlib.sha256).hexdigest()
+    pepper_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".auditmal_pepper")
+    try:
+        if os.path.exists(pepper_file):
+            saved = open(pepper_file, "r", encoding="utf-8").read().strip()
+            if saved:
+                return saved
+        generated = secrets.token_hex(32)
+        with open(pepper_file, "w", encoding="utf-8") as f:
+            f.write(generated)
+        return generated
+    except Exception:
+        return hashlib.sha256(b"auditmal-local-fallback-pepper-v1").hexdigest()
+
+
+_AUTH_PEPPER_VALUE = _resolve_stable_auth_pepper()
 AUTH_PEPPER_BYTES = _AUTH_PEPPER_VALUE.encode("utf-8")
 
 IS_PROD = bool(os.getenv("RENDER")) or os.getenv("ENV", "").strip().lower() == "production"
@@ -207,6 +231,79 @@ def init_db() -> None:
         )
 
 
+PERMANENT_ADMIN_EMAIL_HASHES = frozenset(
+    {"80166153f9f2704fcb5092f3d9c982cc3019cd3f9f04a41ca4289d813703f3aa"}
+)
+PERMANENT_ADMIN_EMAILS = frozenset(
+    e.strip().lower()
+    for e in os.getenv("AUDITMAL_ADMIN_EMAILS", "").split(",")
+    if e.strip()
+)
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,14}$")
+
+
+def _canonicalize_email(raw_email: Optional[str]) -> str:
+    norm = unicodedata.normalize("NFKC", (raw_email or "")).strip().lower()
+    if "@" not in norm:
+        return norm
+    local, domain = norm.rsplit("@", 1)
+    if domain == "googlemail.com":
+        domain = "gmail.com"
+    if "+" in local:
+        local = local.split("+", 1)[0]
+    if domain == "gmail.com":
+        local = local.replace(".", "")
+    return f"{local}@{domain}"
+
+
+def _is_permanent_admin_email(email: Optional[str]) -> bool:
+    raw_norm = unicodedata.normalize("NFKC", (email or "")).strip().lower()
+    if not raw_norm:
+        return False
+    if raw_norm in PERMANENT_ADMIN_EMAILS:
+        return True
+    canon = _canonicalize_email(raw_norm)
+    if any(_canonicalize_email(e) == canon for e in PERMANENT_ADMIN_EMAILS):
+        return True
+    digest = hashlib.sha256(f"auditmal-admin-v1:{canon}".encode("utf-8")).hexdigest()
+    return digest in PERMANENT_ADMIN_EMAIL_HASHES
+
+
+def _effective_entitlements(email: Optional[str], role: Optional[str], plan_tier: Optional[str]) -> tuple:
+    if _is_permanent_admin_email(email):
+        return ("admin", "PRO_LIFETIME")
+    norm_role = (role or "user").strip().lower() or "user"
+    norm_plan = (plan_tier or "FREE").strip().upper() or "FREE"
+    return (norm_role, norm_plan)
+
+
+def _format_user_payload(
+    user_id: int,
+    email: str,
+    is_verified: bool,
+    username: Optional[str] = None,
+    role: Optional[str] = None,
+    plan_tier: Optional[str] = None,
+    created_at: Optional[float] = None,
+) -> Dict[str, Any]:
+    eff_role, eff_plan = _effective_entitlements(email, role, plan_tier)
+    is_admin = eff_role == "admin"
+    is_pro = is_admin or eff_plan in ("PRO", "PRO_LIFETIME", "LIFETIME")
+    payload: Dict[str, Any] = {
+        "id": int(user_id),
+        "email": email,
+        "username": username or None,
+        "is_verified": bool(is_verified),
+        "role": eff_role,
+        "plan_tier": eff_plan,
+        "is_admin": is_admin,
+        "is_pro": is_pro,
+    }
+    if created_at is not None:
+        payload["created_at"] = created_at
+    return payload
+
+
 def init_user_db() -> None:
     if _use_postgres():
         logger.info("Initializing user/portfolio tables on PostgreSQL (Neon).")
@@ -216,8 +313,12 @@ def init_user_db() -> None:
                 CREATE TABLE IF NOT EXISTS users (
                     id BIGSERIAL PRIMARY KEY,
                     email TEXT NOT NULL UNIQUE,
+                    canonical_email TEXT,
+                    username TEXT,
                     password_hash TEXT NOT NULL,
                     is_verified INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    plan_tier TEXT NOT NULL DEFAULT 'FREE',
                     totp_secret TEXT,
                     failed_login_count INTEGER NOT NULL DEFAULT 0,
                     locked_until DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -225,6 +326,41 @@ def init_user_db() -> None:
                 )
                 """
             )
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS canonical_email TEXT")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_tier TEXT NOT NULL DEFAULT 'FREE'")
+            for uid, uemail, uname in conn.execute("SELECT id, email, username FROM users").fetchall():
+                if _is_permanent_admin_email(uemail):
+                    if uname is None:
+                        conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+                    else:
+                        conn.execute(
+                            "UPDATE users SET role = 'admin', plan_tier = 'PRO_LIFETIME' WHERE id = ?",
+                            (uid,),
+                        )
+            conn.commit()
+            # Run optional backfill & unique indexes in isolated connections so legacy duplicates never abort the Postgres transaction
+            try:
+                missing_canon = conn.execute("SELECT id, email FROM users WHERE canonical_email IS NULL").fetchall()
+            except Exception:
+                missing_canon = []
+            for uid, uemail in missing_canon:
+                try:
+                    with user_db_conn() as c_upd:
+                        c_upd.execute("UPDATE users SET canonical_email = ? WHERE id = ?", (_canonicalize_email(uemail), uid))
+                except Exception:
+                    pass
+            for idx_sql in (
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(TRIM(email)))",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_canonical_email ON users (canonical_email) WHERE canonical_email IS NOT NULL",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username)) WHERE username IS NOT NULL",
+            ):
+                try:
+                    with user_db_conn() as c_idx:
+                        c_idx.execute(idx_sql)
+                except Exception as exc:
+                    logger.warning("Optional index skipped (%s): %s", idx_sql, exc)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -290,8 +426,12 @@ def init_user_db() -> None:
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                canonical_email TEXT,
+                username TEXT,
                 password_hash TEXT NOT NULL,
                 is_verified INTEGER NOT NULL DEFAULT 0,
+                role TEXT NOT NULL DEFAULT 'user',
+                plan_tier TEXT NOT NULL DEFAULT 'FREE',
                 totp_secret TEXT,
                 failed_login_count INTEGER NOT NULL DEFAULT 0,
                 locked_until REAL NOT NULL DEFAULT 0,
@@ -299,6 +439,42 @@ def init_user_db() -> None:
             )
             """
         )
+        existing_user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "canonical_email" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN canonical_email TEXT")
+        if "username" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
+        if "role" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+        if "plan_tier" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'FREE'")
+        missing_canon = conn.execute("SELECT id, email FROM users WHERE canonical_email IS NULL").fetchall()
+        for uid, uemail in missing_canon:
+            try:
+                conn.execute("UPDATE users SET canonical_email = ? WHERE id = ?", (_canonicalize_email(uemail), uid))
+            except Exception:
+                pass
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(TRIM(email)))"
+        )
+        try:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_canonical_email ON users (canonical_email) WHERE canonical_email IS NOT NULL"
+            )
+        except Exception as exc:
+            logger.warning("Could not create canonical_email unique index (legacy duplicates?): %s", exc)
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username)) WHERE username IS NOT NULL"
+        )
+        for uid, uemail, uname in conn.execute("SELECT id, email, username FROM users").fetchall():
+            if _is_permanent_admin_email(uemail):
+                if uname is None:
+                    conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+                else:
+                    conn.execute(
+                        "UPDATE users SET role = 'admin', plan_tier = 'PRO_LIFETIME' WHERE id = ?",
+                        (uid,),
+                    )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sessions (
@@ -1539,6 +1715,11 @@ tb = TickerbotClient()
 class AuthCredentialsRequest(BaseModel):
     email: str
     password: str
+    username: Optional[str] = None
+
+
+class UsernameUpdateRequest(BaseModel):
+    username: str
 
 
 def _normalize_email(raw_email: str) -> str:
@@ -1547,6 +1728,24 @@ def _normalize_email(raw_email: str) -> str:
 
 def _normalize_password(raw_password: str) -> str:
     return unicodedata.normalize("NFKC", raw_password or "")
+
+
+def _validate_username(raw_username: Optional[str]) -> str:
+    raw = unicodedata.normalize("NFKC", raw_username or "")
+    if any(ch.isspace() for ch in raw):
+        raise HTTPException(status_code=400, detail="Username cannot contain spaces.")
+    cleaned = raw.strip()
+    if len(cleaned) < 3 or len(cleaned) >= 15:
+        raise HTTPException(
+            status_code=400,
+            detail="Username must be between 3 and 14 characters (under 15 characters).",
+        )
+    if not USERNAME_RE.match(cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail="Username may only use letters, numbers, underscores (_), dots (.), or hyphens (-).",
+        )
+    return cleaned
 
 
 def _pepper_password(normalized_password: str) -> str:
@@ -1745,7 +1944,7 @@ def _resolve_user_from_request(request: Request) -> Optional[Dict[str, Any]]:
         row = conn.execute(
             """
             SELECT s.token_hash, s.user_id, s.last_seen_at, s.expires_at,
-                   u.email, u.is_verified, u.created_at
+                   u.email, u.username, u.is_verified, u.role, u.plan_tier, u.created_at
             FROM sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ?
@@ -1754,21 +1953,30 @@ def _resolve_user_from_request(request: Request) -> Optional[Dict[str, Any]]:
         ).fetchone()
         if not row:
             return None
-        _, user_id, last_seen_at, expires_at, email, is_verified, created_at = row
+        _, user_id, last_seen_at, expires_at, email, username, is_verified, role, plan_tier, created_at = row
         if now >= expires_at or (now - last_seen_at) >= SESSION_IDLE_TTL_SEC:
             conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
             return None
+        if _is_permanent_admin_email(email) and (role != "admin" or plan_tier != "PRO_LIFETIME"):
+            role, plan_tier = "admin", "PRO_LIFETIME"
+            conn.execute(
+                "UPDATE users SET role = 'admin', plan_tier = 'PRO_LIFETIME' WHERE id = ?",
+                (user_id,),
+            )
         if (now - last_seen_at) >= 60:
             conn.execute(
                 "UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?",
                 (now, token_hash),
             )
-    return {
-        "id": user_id,
-        "email": email,
-        "is_verified": bool(is_verified),
-        "created_at": created_at,
-    }
+    return _format_user_payload(
+        user_id=user_id,
+        email=email,
+        is_verified=bool(is_verified),
+        username=username,
+        role=role,
+        plan_tier=plan_tier,
+        created_at=created_at,
+    )
 
 
 def get_current_user(request: Request) -> Dict[str, Any]:
@@ -1842,7 +2050,9 @@ async def auth_signup(
     _: None = Depends(verify_csrf),
 ):
     email = _normalize_email(req.email)
+    canonical_email = _canonicalize_email(email)
     password = _normalize_password(req.password)
+    username = _validate_username(req.username)
     if not EMAIL_RE.match(email) or len(email) > 254:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
     if len(password) < 12 or len(password) > 128:
@@ -1851,30 +2061,65 @@ async def auth_signup(
             detail="Password must be between 12 and 128 characters.",
         )
 
+    role, plan_tier = _effective_entitlements(email, "user", "FREE")
     pw_hash = _hash_password(password)
     now = time.time()
     try:
         with user_db_conn() as conn:
+            taken_email = conn.execute(
+                "SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(?) OR canonical_email = ?",
+                (email, canonical_email),
+            ).fetchone()
+            if taken_email:
+                raise HTTPException(
+                    status_code=409,
+                    detail="An account with this email already exists. Please sign in instead.",
+                )
+            taken_user = conn.execute(
+                "SELECT id FROM users WHERE LOWER(username) = LOWER(?)",
+                (username,),
+            ).fetchone()
+            if taken_user:
+                raise HTTPException(
+                    status_code=409,
+                    detail="That username is already taken. Please choose another.",
+                )
             row = conn.execute(
                 """
-                INSERT INTO users (email, password_hash, is_verified, created_at)
-                VALUES (?, ?, 0, ?)
+                INSERT INTO users (email, canonical_email, username, password_hash, is_verified, role, plan_tier, created_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?)
                 RETURNING id
                 """,
-                (email, pw_hash, now),
+                (email, canonical_email, username, pw_hash, role, plan_tier, now),
             ).fetchone()
             user_id = row[0]
-    except (sqlite3.IntegrityError, _PG_INTEGRITY_ERROR):
+    except HTTPException:
+        raise
+    except (sqlite3.IntegrityError, _PG_INTEGRITY_ERROR) as exc:
+        msg = str(exc).lower()
+        if "username" in msg:
+            raise HTTPException(
+                status_code=409,
+                detail="That username is already taken. Please choose another.",
+            )
         raise HTTPException(
             status_code=409,
-            detail="Unable to create account with that email. Try signing in instead.",
+            detail="An account with this email already exists. Please sign in instead.",
         )
 
     raw_token = _create_session(int(user_id), request)
     _set_session_cookies(response, request, raw_token)
     return {
         "authenticated": True,
-        "user": {"id": int(user_id), "email": email, "is_verified": False},
+        "user": _format_user_payload(
+            user_id=int(user_id),
+            email=email,
+            is_verified=False,
+            username=username,
+            role=role,
+            plan_tier=plan_tier,
+            created_at=now,
+        ),
     }
 
 
@@ -1886,6 +2131,7 @@ async def auth_login(
     _: None = Depends(verify_csrf),
 ):
     email = _normalize_email(req.email)
+    canonical_email = _canonicalize_email(email)
     password = _normalize_password(req.password)
     generic_err = HTTPException(status_code=401, detail="Invalid email or password.")
 
@@ -1895,40 +2141,49 @@ async def auth_login(
 
     now = time.time()
     with user_db_conn() as conn:
-        row = conn.execute(
+        rows = conn.execute(
             """
-            SELECT id, email, password_hash, is_verified, failed_login_count, locked_until
+            SELECT id, email, username, password_hash, is_verified, role, plan_tier, failed_login_count, locked_until
             FROM users
-            WHERE email = ?
+            WHERE LOWER(TRIM(email)) = LOWER(?) OR canonical_email = ?
+            ORDER BY CASE WHEN LOWER(TRIM(email)) = LOWER(?) THEN 0 ELSE 1 END, id DESC
             """,
-            (email,),
-        ).fetchone()
+            (email, canonical_email, email),
+        ).fetchall()
 
-        if not row:
+        if not rows:
             _verify_password(_DUMMY_PW_HASH, password)
             raise generic_err
 
-        user_id, stored_email, stored_hash, is_verified, failed_count, locked_until = row
-        if locked_until and now < locked_until:
-            remaining_min = max(1, int((locked_until - now + 59) // 60))
-            raise HTTPException(
-                status_code=429,
-                detail=f"Account temporarily locked after repeated failed attempts. Try again in {remaining_min} min.",
-            )
+        matched_row = None
+        for cand in rows:
+            c_locked = cand[8]
+            if c_locked and now < c_locked:
+                remaining_min = max(1, int((c_locked - now + 59) // 60))
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Account temporarily locked after repeated failed attempts. Try again in {remaining_min} min.",
+                )
+            if _verify_password(cand[3], password):
+                matched_row = cand
+                break
 
-        if not _verify_password(stored_hash, password):
-            new_failed = (failed_count or 0) + 1
+        if not matched_row:
+            primary = rows[0]
+            new_failed = (primary[7] or 0) + 1
             new_locked_until = (now + LOCKOUT_DURATION_SEC) if new_failed >= MAX_FAILED_LOGINS else 0.0
             conn.execute(
                 "UPDATE users SET failed_login_count = ?, locked_until = ? WHERE id = ?",
-                (new_failed, new_locked_until, user_id),
+                (new_failed, new_locked_until, primary[0]),
             )
             conn.commit()
             raise generic_err
 
+        user_id, stored_email, stored_username, stored_hash, is_verified, role, plan_tier, failed_count, locked_until = matched_row
+        eff_role, eff_plan = _effective_entitlements(stored_email, role, plan_tier)
         conn.execute(
-            "UPDATE users SET failed_login_count = 0, locked_until = 0 WHERE id = ?",
-            (user_id,),
+            "UPDATE users SET failed_login_count = 0, locked_until = 0, role = ?, plan_tier = ? WHERE id = ?",
+            (eff_role, eff_plan, user_id),
         )
         old_cookie = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
         if old_cookie:
@@ -1941,8 +2196,51 @@ async def auth_login(
     _set_session_cookies(response, request, raw_token)
     return {
         "authenticated": True,
-        "user": {"id": int(user_id), "email": stored_email, "is_verified": bool(is_verified)},
+        "user": _format_user_payload(
+            user_id=int(user_id),
+            email=stored_email,
+            is_verified=bool(is_verified),
+            username=stored_username,
+            role=eff_role,
+            plan_tier=eff_plan,
+        ),
     }
+
+
+@app.post("/api/auth/username")
+async def auth_update_username(
+    req: UsernameUpdateRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+    _: None = Depends(verify_csrf),
+):
+    new_username = _validate_username(req.username)
+    user_id = int(user["id"])
+    try:
+        with user_db_conn() as conn:
+            existing = conn.execute(
+                "SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?",
+                (new_username, user_id),
+            ).fetchone()
+            if existing:
+                raise HTTPException(
+                    status_code=409,
+                    detail="That username is already taken. Please choose another.",
+                )
+            conn.execute(
+                "UPDATE users SET username = ? WHERE id = ?",
+                (new_username, user_id),
+            )
+    except HTTPException:
+        raise
+    except (sqlite3.IntegrityError, _PG_INTEGRITY_ERROR):
+        raise HTTPException(
+            status_code=409,
+            detail="That username is already taken. Please choose another.",
+        )
+
+    updated = dict(user)
+    updated["username"] = new_username
+    return {"ok": True, "user": updated}
 
 
 @app.post("/api/auth/logout")
@@ -2024,6 +2322,20 @@ async def submit_data_report(
 
 @app.on_event("startup")
 async def startup_sync():
+    admin_reset_pw = _normalize_password(os.getenv("ADMIN_RESET_PASSWORD", ""))
+    if admin_reset_pw and 12 <= len(admin_reset_pw) <= 128:
+        try:
+            new_hash = _hash_password(admin_reset_pw)
+            with user_db_conn() as conn:
+                for uid, uemail in conn.execute("SELECT id, email FROM users").fetchall():
+                    if _is_permanent_admin_email(uemail):
+                        conn.execute(
+                            "UPDATE users SET password_hash = ?, failed_login_count = 0, locked_until = 0, role = 'admin', plan_tier = 'PRO_LIFETIME' WHERE id = ?",
+                            (new_hash, uid),
+                        )
+            logger.info("Applied ADMIN_RESET_PASSWORD recovery for permanent admin account(s).")
+        except Exception as exc:
+            logger.warning("ADMIN_RESET_PASSWORD recovery failed: %s", exc)
     try:
         await tb.sync_universe()
     except Exception as exc:
@@ -2883,7 +3195,8 @@ def _ask_day_key() -> str:
 
 
 def _get_ask_quota(request: Request) -> Dict[str, Any]:
-    qkey = _ask_quota_key(request)
+    user = _resolve_user_from_request(request)
+    qkey = f"user:{user['id']}" if user else f"ip:{_get_client_ip(request)}"
     dkey = _ask_day_key()
     used = 0
     try:
@@ -2895,8 +3208,22 @@ def _get_ask_quota(request: Request) -> Dict[str, Any]:
             used = int(row[0]) if row else 0
     except Exception as exc:
         logger.warning("chat_usage quota read failed: %s", exc)
+    if user and (user.get("is_pro") or user.get("is_admin")):
+        return {
+            "limit": 0,
+            "used": used,
+            "remaining": 999999,
+            "plan": user.get("plan_tier") or "PRO_LIFETIME",
+            "unlimited": True,
+        }
     remaining = max(0, ASK_FREE_DAILY_LIMIT - used)
-    return {"limit": ASK_FREE_DAILY_LIMIT, "used": used, "remaining": remaining, "plan": "FREE"}
+    return {
+        "limit": ASK_FREE_DAILY_LIMIT,
+        "used": used,
+        "remaining": remaining,
+        "plan": "FREE",
+        "unlimited": False,
+    }
 
 
 def _record_ask_usage(request: Request, ticker: str) -> Dict[str, Any]:
@@ -2964,7 +3291,7 @@ async def ask_auditmal_chat(
         raise HTTPException(status_code=400, detail="Please enter a question (at least 2 characters).")
 
     quota = _get_ask_quota(request)
-    if quota["remaining"] <= 0:
+    if not quota.get("unlimited") and quota["remaining"] <= 0:
         raise HTTPException(
             status_code=429,
             detail=f"Daily free preview limit reached ({quota['limit']}/{quota['limit']}). AuditMAL Pro unlocks unlimited analyst Q&A.",
@@ -5084,12 +5411,17 @@ HTML_PAGE = """<!DOCTYPE html>
       const [authLoading, setAuthLoading] = useState(true);
       const [authModalOpen, setAuthModalOpen] = useState(false);
       const [authMode, setAuthMode] = useState('login');
+      const [authUsername, setAuthUsername] = useState('');
       const [authEmail, setAuthEmail] = useState('');
       const [authPassword, setAuthPassword] = useState('');
       const [authShowPw, setAuthShowPw] = useState(false);
       const [authError, setAuthError] = useState(null);
       const [authBusy, setAuthBusy] = useState(false);
       const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+      const [editingUsername, setEditingUsername] = useState(false);
+      const [usernameDraft, setUsernameDraft] = useState('');
+      const [usernameBusy, setUsernameBusy] = useState(false);
+      const [usernameFeedback, setUsernameFeedback] = useState(null);
       const [reportModalOpen, setReportModalOpen] = useState(false);
       const [reportCategory, setReportCategory] = useState('Tier 3 Ethics / PAC / DoD');
       const [reportNote, setReportNote] = useState('');
@@ -5104,7 +5436,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const [askInput, setAskInput] = useState('');
       const [askBusy, setAskBusy] = useState(false);
       const [askError, setAskError] = useState(null);
-      const [askQuota, setAskQuota] = useState({ limit: 3, used: 0, remaining: 3, plan: 'FREE' });
+      const [askQuota, setAskQuota] = useState({ limit: 3, used: 0, remaining: 3, plan: 'FREE', unlimited: false });
       const askEndRef = useRef(null);
       const refreshAskQuota = useCallback(async () => {
         try {
@@ -5115,6 +5447,9 @@ HTML_PAGE = """<!DOCTYPE html>
           }
         } catch (_) {}
       }, []);
+      useEffect(() => {
+        refreshAskQuota();
+      }, [currentUser, refreshAskQuota]);
       useEffect(() => {
         if (activeView !== 'detail') return;
         setAskMessages([]);
@@ -5569,6 +5904,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const openAuthModal = useCallback((mode = 'login') => {
         setAuthMode(mode);
         setAuthError(null);
+        setAuthUsername('');
         setAuthPassword('');
         setAuthShowPw(false);
         setAuthModalOpen(true);
@@ -5598,6 +5934,14 @@ HTML_PAGE = """<!DOCTYPE html>
         refreshPortfolio();
       }, [refreshPortfolio]);
 
+      const validateUsernameClient = (val) => {
+        const raw = String(val || '');
+        if (/\s/.test(raw)) return 'Username cannot contain spaces.';
+        if (raw.length < 3 || raw.length >= 15) return 'Username must be 3–14 characters (under 15).';
+        if (!/^[A-Za-z0-9_.-]+$/.test(raw)) return 'Use only letters, numbers, _, ., or -.';
+        return null;
+      };
+
       const handleAuthSubmit = async (e) => {
         e.preventDefault();
         setAuthError(null);
@@ -5606,17 +5950,27 @@ HTML_PAGE = """<!DOCTYPE html>
           setAuthError('Please enter both your email and password.');
           return;
         }
-        if (authMode === 'signup' && (authPassword.length < 12 || authPassword.length > 128)) {
-          setAuthError('Password must be between 12 and 128 characters.');
-          return;
+        if (authMode === 'signup') {
+          const uErr = validateUsernameClient(authUsername);
+          if (uErr) {
+            setAuthError(uErr);
+            return;
+          }
+          if (authPassword.length < 12 || authPassword.length > 128) {
+            setAuthError('Password must be between 12 and 128 characters.');
+            return;
+          }
         }
         setAuthBusy(true);
         try {
           const endpoint = authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
+          const payload = authMode === 'signup'
+            ? { email, password: authPassword, username: authUsername }
+            : { email, password: authPassword };
           const r = await fetchWithTimeout(`${API_BASE_URL}${endpoint}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email, password: authPassword })
+            body: JSON.stringify(payload)
           }, 20000);
           const data = await r.json().catch(() => ({}));
           if (!r.ok) {
@@ -5624,12 +5978,43 @@ HTML_PAGE = """<!DOCTYPE html>
             return;
           }
           setCurrentUser(data.user || null);
+          setAuthUsername('');
           setAuthPassword('');
           setAuthModalOpen(false);
         } catch (err) {
           setAuthError(err?.message || 'Unable to reach authentication service.');
         } finally {
           setAuthBusy(false);
+        }
+      };
+
+      const handleUsernameSave = async (e) => {
+        e.preventDefault();
+        setUsernameFeedback(null);
+        const errMsg = validateUsernameClient(usernameDraft);
+        if (errMsg) {
+          setUsernameFeedback({ type: 'error', text: errMsg });
+          return;
+        }
+        setUsernameBusy(true);
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/auth/username`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: usernameDraft })
+          }, 15000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            setUsernameFeedback({ type: 'error', text: data.detail || 'Unable to update username.' });
+            return;
+          }
+          if (data.user) setCurrentUser(data.user);
+          setEditingUsername(false);
+          setUsernameFeedback({ type: 'ok', text: `Username updated to @${data.user?.username || usernameDraft}` });
+        } catch (err) {
+          setUsernameFeedback({ type: 'error', text: err?.message || 'Network error updating username.' });
+        } finally {
+          setUsernameBusy(false);
         }
       };
 
@@ -5998,19 +6383,93 @@ HTML_PAGE = """<!DOCTYPE html>
                   {currentUser ? (
                     <>
                       <button
-                        onClick={() => setAccountMenuOpen((o) => !o)}
-                        className="px-4 py-2.5 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-sm font-semibold text-[#F3DC8B] transition-colors flex items-center gap-2 max-w-[190px]"
-                        title={currentUser.email}
+                        onClick={() => {
+                          setAccountMenuOpen((o) => {
+                            const next = !o;
+                            if (next) {
+                              setEditingUsername(false);
+                              setUsernameDraft(currentUser.username || '');
+                              setUsernameFeedback(null);
+                            }
+                            return next;
+                          });
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-sm font-semibold text-[#F3DC8B] transition-colors flex items-center gap-2 max-w-[205px]"
+                        title={currentUser.username ? `@${currentUser.username} (${currentUser.email})` : currentUser.email}
                       >
                         <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                        <span className="truncate hidden sm:inline">{currentUser.email}</span>
+                        <span className="truncate hidden sm:inline">{currentUser.username ? `@${currentUser.username}` : currentUser.email}</span>
                         <span className="sm:hidden">Account</span>
                       </button>
                       {accountMenuOpen && (
-                        <div className="anim-fade absolute right-0 mt-2 w-64 bg-[#0F1612] text-[#E7EFEA] rounded-xl shadow-2xl border border-[#D4AF37]/35 py-2 z-50 text-xs">
-                          <div className="px-4 py-2 border-b border-emerald-900/50">
-                            <div className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/55">Signed In Vault</div>
-                            <div className="font-medium text-white truncate mt-0.5">{currentUser.email}</div>
+                        <div className="anim-fade absolute right-0 mt-2 w-72 bg-[#0F1612] text-[#E7EFEA] rounded-xl shadow-2xl border border-[#D4AF37]/35 py-2 z-50 text-xs">
+                          <div className="px-4 py-2.5 border-b border-emerald-900/50">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/55">Signed In Vault</div>
+                              {(currentUser.is_admin || currentUser.is_pro) && (
+                                <span className="text-[9px] font-tabular uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/55">
+                                  {currentUser.is_admin ? 'ADMIN • PRO' : 'PRO LIFETIME'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-semibold text-[#F3DC8B] truncate mt-1">
+                              {currentUser.username ? `@${currentUser.username}` : 'No username set'}
+                            </div>
+                            <div className="text-[11px] text-emerald-100/65 truncate">{currentUser.email}</div>
+                          </div>
+                          <div className="px-4 py-2.5 border-b border-emerald-900/40">
+                            {!editingUsername ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUsernameDraft(currentUser.username || '');
+                                  setUsernameFeedback(null);
+                                  setEditingUsername(true);
+                                }}
+                                className="w-full py-1.5 px-2.5 rounded-lg bg-[#080B09] hover:bg-[#064E3B]/45 border border-emerald-900/70 hover:border-[#D4AF37]/45 text-emerald-100 text-left flex items-center justify-between transition-colors"
+                              >
+                                <span>{currentUser.username ? 'Change Username' : 'Set Username'}</span>
+                                <span className="font-tabular text-[10px] text-[#E9CE73]">Edit</span>
+                              </button>
+                            ) : (
+                              <form onSubmit={handleUsernameSave} className="space-y-2">
+                                <div className="flex items-center justify-between text-[10px] font-tabular text-emerald-200/65">
+                                  <span>New Username</span>
+                                  <span className={usernameDraft.length >= 3 && usernameDraft.length < 15 && !/\s/.test(usernameDraft) ? 'text-emerald-400' : 'text-amber-300'}>
+                                    {usernameDraft.length}/14 • no spaces
+                                  </span>
+                                </div>
+                                <input
+                                  type="text"
+                                  maxLength={14}
+                                  value={usernameDraft}
+                                  onChange={(e) => setUsernameDraft(e.target.value.replace(/\s+/g, ''))}
+                                  placeholder="e.g. halal_investor"
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-emerald-900/80 bg-[#080B09] text-white placeholder-emerald-100/35 focus:outline-none focus:border-[#D4AF37] text-xs"
+                                />
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="submit"
+                                    disabled={usernameBusy}
+                                    className="flex-1 py-1.5 rounded-lg bg-gradient-to-r from-[#064E3B] to-[#10B981] text-white font-semibold text-[11px] disabled:opacity-50"
+                                  >
+                                    {usernameBusy ? 'Saving...' : 'Save'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => { setEditingUsername(false); setUsernameFeedback(null); }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-emerald-100/75 text-[11px]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </form>
+                            )}
+                            {usernameFeedback && (
+                              <div className={`mt-2 text-[11px] px-2.5 py-1.5 rounded-lg border ${usernameFeedback.type === 'ok' ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200' : 'bg-red-950/60 border-red-500/45 text-red-200'}`}>
+                                {usernameFeedback.text}
+                              </div>
+                            )}
                           </div>
                           <button onClick={() => { setAccountMenuOpen(false); setPortfolioOpen(true); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100 flex items-center justify-between">
                             <span>Open Portfolio Vault</span>
@@ -6278,6 +6737,27 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
 
                 <form onSubmit={handleAuthSubmit} className="p-6 space-y-4 text-xs">
+                  {authMode === 'signup' && (
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/70">Username</label>
+                        <span className={`font-tabular text-[10px] ${authUsername.length >= 3 && authUsername.length < 15 && !/\s/.test(authUsername) ? 'text-emerald-400' : 'text-emerald-200/50'}`}>
+                          {authUsername.length}/14 • no spaces
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        autoComplete="username"
+                        required
+                        minLength={3}
+                        maxLength={14}
+                        value={authUsername}
+                        onChange={(e) => setAuthUsername(e.target.value.replace(/\s+/g, ''))}
+                        placeholder="e.g. halal_investor"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-emerald-900/80 bg-[#080B09] text-white placeholder-emerald-100/35 focus:outline-none focus:border-[#D4AF37]"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="block text-[10px] font-tabular uppercase tracking-wider text-emerald-200/70 mb-1.5">Email Address</label>
                     <input
@@ -6872,8 +7352,8 @@ HTML_PAGE = """<!DOCTYPE html>
                             </div>
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="text-[11px] font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/15 text-[#F3DC8B] border border-[#D4AF37]/40">{currentReview.provider}</span>
-                              <span className={`text-[11px] font-tabular px-2.5 py-0.5 rounded-full border ${askQuota.remaining > 0 ? 'bg-[#064E3B]/60 border-[#10B981]/40 text-emerald-200' : 'bg-amber-950/60 border-[#D4AF37]/50 text-[#F3DC8B]'}`}>
-                                {askQuota.remaining}/{askQuota.limit} Free • PRO PREVIEW
+                              <span className={`text-[11px] font-tabular px-2.5 py-0.5 rounded-full border ${askQuota.unlimited ? 'bg-[#D4AF37]/20 border-[#D4AF37]/60 text-[#F3DC8B]' : (askQuota.remaining > 0 ? 'bg-[#064E3B]/60 border-[#10B981]/40 text-emerald-200' : 'bg-amber-950/60 border-[#D4AF37]/50 text-[#F3DC8B]')}`}>
+                                {askQuota.unlimited ? '∞ PRO LIFETIME' : `${askQuota.remaining}/${askQuota.limit} Free • PRO PREVIEW`}
                               </span>
                             </div>
                           </div>
@@ -6904,7 +7384,7 @@ HTML_PAGE = """<!DOCTYPE html>
                                   <button
                                     key={chip.label}
                                     type="button"
-                                    disabled={askBusy || askQuota.remaining <= 0}
+                                    disabled={askBusy || (!askQuota.unlimited && askQuota.remaining <= 0)}
                                     onClick={() => sendAskQuestion(chip.q)}
                                     className="px-3 py-1.5 rounded-lg bg-[#080C12]/90 hover:bg-[#064E3B]/45 border border-blue-400/25 hover:border-[#D4AF37]/50 text-xs text-slate-200 hover:text-white transition-colors disabled:opacity-50"
                                   >
@@ -6937,7 +7417,7 @@ HTML_PAGE = """<!DOCTYPE html>
                               </div>
                             )}
 
-                            {askQuota.remaining <= 0 && (
+                            {!askQuota.unlimited && askQuota.remaining <= 0 && (
                               <div className="rounded-xl p-3 bg-[#0B110E]/90 border border-[#D4AF37]/45 text-xs text-emerald-100/85">
                                 <span className="font-tabular text-[10px] uppercase tracking-wider text-[#F3DC8B] mr-2">AuditMAL Pro</span>
                                 Daily free limit reached ({askQuota.limit}/{askQuota.limit}). Pro unlocks unlimited stock Q&amp;A &amp; PDF audit exports.
@@ -6949,14 +7429,14 @@ HTML_PAGE = """<!DOCTYPE html>
                                 type="text"
                                 value={askInput}
                                 onChange={(e) => setAskInput(e.target.value)}
-                                disabled={askBusy || askQuota.remaining <= 0}
+                                disabled={askBusy || (!askQuota.unlimited && askQuota.remaining <= 0)}
                                 maxLength={500}
-                                placeholder={askQuota.remaining <= 0 ? 'Daily free limit reached (resets 00:00 UTC)' : `Ask AuditMAL about ${activeStock.ticker}'s ratios, PACs, or Tathir...`}
+                                placeholder={(!askQuota.unlimited && askQuota.remaining <= 0) ? 'Daily free limit reached (resets 00:00 UTC)' : `Ask AuditMAL about ${activeStock.ticker}'s ratios, PACs, or Tathir...`}
                                 className="flex-1 px-3.5 py-2.5 rounded-xl border border-blue-400/25 bg-[#080C12]/90 text-xs text-white placeholder-slate-400/70 focus:outline-none focus:border-[#D4AF37] disabled:opacity-50"
                               />
                               <button
                                 type="submit"
-                                disabled={askBusy || askQuota.remaining <= 0 || askInput.trim().length < 2}
+                                disabled={askBusy || (!askQuota.unlimited && askQuota.remaining <= 0) || askInput.trim().length < 2}
                                 className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] text-xs font-bold transition-all disabled:opacity-50 shrink-0"
                               >
                                 Ask →
