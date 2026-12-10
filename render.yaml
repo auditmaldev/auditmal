@@ -14,6 +14,8 @@ services:
         generateValue: true
       - key: COOKIE_SECURE
         value: "true"
+      - key: DATABASE_URL
+        sync: false
       - key: ALPACA_API_KEY
         sync: false
       - key: ALPACA_API_SECRET

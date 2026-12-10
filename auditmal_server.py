@@ -16,6 +16,7 @@ try:
 except ImportError:
     import xml.etree.ElementTree as ET  # type: ignore[no-redef]
 from collections import defaultdict
+from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, urlparse
@@ -27,6 +28,13 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
+
+try:
+    import psycopg as _psycopg
+    _PG_INTEGRITY_ERROR = _psycopg.errors.IntegrityError
+except ImportError:
+    _psycopg = None
+    _PG_INTEGRITY_ERROR = sqlite3.IntegrityError  # type: ignore[assignment]
 
 try:
     from argon2 import PasswordHasher as _Argon2PasswordHasher
@@ -123,7 +131,40 @@ MARKETAUX_API_KEY = os.getenv("MARKETAUX_API_KEY", "").strip()
 SEC_USER_AGENT = os.getenv("SEC_USER_AGENT", "AuditMAL/1.0 (compliance-audit@auditmal.org)").strip()
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auditmal_cache.db")
 USER_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auditmal_users.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 WHITEPAPER_PDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "AuditMAL_Whitepaper_v1.0.pdf")
+
+
+def _use_postgres() -> bool:
+    return bool(DATABASE_URL and _psycopg is not None)
+
+
+class _UserDBConn:
+    """Thin dual-backend wrapper translating '?' placeholders to '%s' for Neon PostgreSQL."""
+
+    def __init__(self, raw_conn: Any, is_pg: bool) -> None:
+        self._conn = raw_conn
+        self.is_pg = is_pg
+
+    def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> Any:
+        if self.is_pg:
+            pg_sql = sql.replace("?", "%s")
+            return self._conn.execute(pg_sql, params)
+        return self._conn.execute(sql, params)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+
+@contextmanager
+def user_db_conn():
+    if _use_postgres():
+        with _psycopg.connect(DATABASE_URL) as raw_conn:
+            yield _UserDBConn(raw_conn, is_pg=True)
+    else:
+        with sqlite3.connect(USER_DB_PATH) as raw_conn:
+            raw_conn.execute("PRAGMA foreign_keys = ON")
+            yield _UserDBConn(raw_conn, is_pg=False)
 
 
 def _current_quarter_key() -> str:
@@ -167,8 +208,71 @@ def init_db() -> None:
 
 
 def init_user_db() -> None:
-    with sqlite3.connect(USER_DB_PATH) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
+    if _use_postgres():
+        logger.info("Initializing user/portfolio tables on PostgreSQL (Neon).")
+        with user_db_conn() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id BIGSERIAL PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    is_verified INTEGER NOT NULL DEFAULT 0,
+                    totp_secret TEXT,
+                    failed_login_count INTEGER NOT NULL DEFAULT 0,
+                    locked_until DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    created_at DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at DOUBLE PRECISION NOT NULL,
+                    last_seen_at DOUBLE PRECISION NOT NULL,
+                    expires_at DOUBLE PRECISION NOT NULL,
+                    ip_address TEXT,
+                    user_agent TEXT
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS portfolio_holdings (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    ticker TEXT NOT NULL,
+                    shares DOUBLE PRECISION NOT NULL,
+                    avg_cost DOUBLE PRECISION NOT NULL,
+                    dividends_received DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                    updated_at DOUBLE PRECISION NOT NULL,
+                    UNIQUE(user_id, ticker)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_portfolio_user_id ON portfolio_holdings(user_id)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS data_reports (
+                    id BIGSERIAL PRIMARY KEY,
+                    ticker TEXT NOT NULL,
+                    policy_mode TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+                    ip_address TEXT,
+                    created_at DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_ticker ON data_reports(ticker)")
+        return
+
+    with user_db_conn() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -235,6 +339,21 @@ def init_user_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_portfolio_user_id ON portfolio_holdings(user_id)"
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS data_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticker TEXT NOT NULL,
+                policy_mode TEXT NOT NULL,
+                category TEXT NOT NULL,
+                note TEXT NOT NULL,
+                user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                ip_address TEXT,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_ticker ON data_reports(ticker)")
 
 
 def get_cached_quote(ticker: str, ttl_sec: int = 60) -> Optional[Dict[str, Any]]:
@@ -1543,8 +1662,7 @@ def _create_session(user_id: int, request: Request) -> str:
     token_hash = _hash_session_token(raw_token)
     ip = _get_client_ip(request)
     ua = (request.headers.get("user-agent") or "")[:300]
-    with sqlite3.connect(USER_DB_PATH) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
+    with user_db_conn() as conn:
         conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
         conn.execute(
             """
@@ -1562,8 +1680,7 @@ def _resolve_user_from_request(request: Request) -> Optional[Dict[str, Any]]:
         return None
     token_hash = _hash_session_token(raw_token)
     now = time.time()
-    with sqlite3.connect(USER_DB_PATH) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
+    with user_db_conn() as conn:
         row = conn.execute(
             """
             SELECT s.token_hash, s.user_id, s.last_seen_at, s.expires_at,
@@ -1676,17 +1793,17 @@ async def auth_signup(
     pw_hash = _hash_password(password)
     now = time.time()
     try:
-        with sqlite3.connect(USER_DB_PATH) as conn:
-            conn.execute("PRAGMA foreign_keys = ON")
-            cur = conn.execute(
+        with user_db_conn() as conn:
+            row = conn.execute(
                 """
                 INSERT INTO users (email, password_hash, is_verified, created_at)
                 VALUES (?, ?, 0, ?)
+                RETURNING id
                 """,
                 (email, pw_hash, now),
-            )
-            user_id = cur.lastrowid
-    except sqlite3.IntegrityError:
+            ).fetchone()
+            user_id = row[0]
+    except (sqlite3.IntegrityError, _PG_INTEGRITY_ERROR):
         raise HTTPException(
             status_code=409,
             detail="Unable to create account with that email. Try signing in instead.",
@@ -1716,8 +1833,7 @@ async def auth_login(
         raise generic_err
 
     now = time.time()
-    with sqlite3.connect(USER_DB_PATH) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
+    with user_db_conn() as conn:
         row = conn.execute(
             """
             SELECT id, email, password_hash, is_verified, failed_login_count, locked_until
@@ -1776,7 +1892,7 @@ async def auth_logout(
 ):
     raw_token = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
     if raw_token:
-        with sqlite3.connect(USER_DB_PATH) as conn:
+        with user_db_conn() as conn:
             conn.execute(
                 "DELETE FROM sessions WHERE token_hash = ?",
                 (_hash_session_token(raw_token),),
@@ -1792,7 +1908,7 @@ async def auth_logout_all(
     user: Dict[str, Any] = Depends(get_current_user),
     _: None = Depends(verify_csrf),
 ):
-    with sqlite3.connect(USER_DB_PATH) as conn:
+    with user_db_conn() as conn:
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
     _clear_session_cookie(response, request)
     return {"authenticated": False, "ok": True}
@@ -1804,6 +1920,45 @@ async def auth_me(request: Request):
     if not user:
         return {"authenticated": False, "user": None}
     return {"authenticated": True, "user": user}
+
+
+class DataReportRequest(BaseModel):
+    ticker: str
+    policy_mode: str = "STRICT"
+    category: str = "Financial Ratio"
+    note: str
+
+
+@app.post("/api/report")
+async def submit_data_report(
+    req: DataReportRequest,
+    request: Request,
+    _: None = Depends(verify_csrf),
+):
+    ip = _get_client_ip(request)
+    ok, retry_after = _check_ip_rate_limit(ip, "data_report", limit=10, window_sec=600)
+    if not ok:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many reports submitted recently. Please wait a few minutes.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    sym = _validate_ticker(req.ticker)
+    mode = "STANDARD" if str(req.policy_mode or "").upper() == "STANDARD" else "STRICT"
+    cat = (req.category or "Other").strip()[:60] or "Other"
+    note = (req.note or "").strip()[:1000]
+    if len(note) < 5:
+        raise HTTPException(status_code=400, detail="Please provide a short description (at least 5 characters).")
+    user = _resolve_user_from_request(request)
+    with user_db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO data_reports (ticker, policy_mode, category, note, user_id, ip_address, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sym, mode, cat, note, user["id"] if user else None, ip, time.time()),
+        )
+    return {"ok": True, "ticker": sym}
 
 
 @app.on_event("startup")
@@ -2727,7 +2882,7 @@ def _evaluate_holding_snapshot(stock: Dict[str, Any], policy_mode: str = "STRICT
 
 
 async def _build_portfolio_summary(user_id: int) -> Dict[str, Any]:
-    with sqlite3.connect(USER_DB_PATH) as conn:
+    with user_db_conn() as conn:
         rows = conn.execute(
             "SELECT ticker, shares, avg_cost, dividends_received, updated_at "
             "FROM portfolio_holdings WHERE user_id = ? ORDER BY ticker ASC",
@@ -2823,8 +2978,7 @@ async def upsert_portfolio_holding(
     if req.shares <= 0 or req.avg_cost < 0 or req.dividends_received < 0:
         raise HTTPException(status_code=400, detail="Shares must be > 0 and cost/dividends >= 0")
 
-    with sqlite3.connect(USER_DB_PATH) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
+    with user_db_conn() as conn:
         conn.execute(
             """
             INSERT INTO portfolio_holdings (user_id, ticker, shares, avg_cost, dividends_received, updated_at)
@@ -2847,7 +3001,7 @@ async def delete_portfolio_holding(
     _: None = Depends(verify_csrf),
 ):
     sym = ticker.strip().upper()
-    with sqlite3.connect(USER_DB_PATH) as conn:
+    with user_db_conn() as conn:
         conn.execute(
             "DELETE FROM portfolio_holdings WHERE user_id = ? AND ticker = ?",
             (user["id"], sym),
@@ -4222,6 +4376,44 @@ HTML_PAGE = """<!DOCTYPE html>
       const [authError, setAuthError] = useState(null);
       const [authBusy, setAuthBusy] = useState(false);
       const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+      const [reportModalOpen, setReportModalOpen] = useState(false);
+      const [reportCategory, setReportCategory] = useState('Tier 3 Ethics / PAC / DoD');
+      const [reportNote, setReportNote] = useState('');
+      const [reportBusy, setReportBusy] = useState(false);
+      const [reportFeedback, setReportFeedback] = useState(null);
+      const openReportModal = useCallback(() => {
+        setReportFeedback(null);
+        setReportNote('');
+        setReportModalOpen(true);
+      }, []);
+      const handleSubmitReport = async (e) => {
+        e.preventDefault();
+        setReportFeedback(null);
+        const trimmed = reportNote.trim();
+        if (trimmed.length < 5) {
+          setReportFeedback({ type: 'err', msg: 'Please add a short note (at least 5 characters).' });
+          return;
+        }
+        setReportBusy(true);
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/report`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticker: selectedTicker, policy_mode: policyMode, category: reportCategory, note: trimmed })
+          }, 15000);
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            setReportFeedback({ type: 'err', msg: j.detail || 'Could not submit report.' });
+          } else {
+            setReportFeedback({ type: 'ok', msg: `Thank you — your report for ${selectedTicker} has been logged for review.` });
+            setReportNote('');
+          }
+        } catch (err) {
+          setReportFeedback({ type: 'err', msg: err?.message || 'Unable to submit report.' });
+        } finally {
+          setReportBusy(false);
+        }
+      };
       const startOnboarding = useCallback(() => {
         setOnboardingStep(1);
         setOnboardingOpen(true);
@@ -5364,6 +5556,44 @@ HTML_PAGE = """<!DOCTYPE html>
             </div>
           )}
 
+          {reportModalOpen && (
+            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => !reportBusy && setReportModalOpen(false)}>
+              <div className="anim-fade w-full max-w-md bg-[#0B110E] border border-[#D4AF37]/45 rounded-2xl shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
+                <div className="px-6 pt-5 pb-4 border-b border-emerald-900/60 flex items-start justify-between gap-4">
+                  <div>
+                    <div className="text-[10px] font-tabular uppercase tracking-[0.18em] text-[#E9CE73]">Beta Feedback • {selectedTicker} ({policyMode})</div>
+                    <h2 className="font-luxury text-2xl font-bold text-[#F7F2E2] mt-1">Report Data or Flag Verdict</h2>
+                  </div>
+                  <button type="button" disabled={reportBusy} onClick={() => setReportModalOpen(false)} className="px-2.5 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold text-xs">✕</button>
+                </div>
+                <form onSubmit={handleSubmitReport} className="p-6 space-y-4 text-xs">
+                  <div>
+                    <label className="block text-[10px] font-tabular uppercase tracking-wider text-emerald-200/70 mb-1.5">Issue Category</label>
+                    <select value={reportCategory} onChange={(e) => setReportCategory(e.target.value)} className="w-full px-3.5 py-2.5 rounded-xl border border-emerald-900/80 bg-[#080B09] text-white focus:outline-none focus:border-[#D4AF37]">
+                      <option value="Tier 3 Ethics / PAC / DoD">Tier 3 Ethics / PAC / DoD Receipt</option>
+                      <option value="Financial Ratio">Tier 1 / Tier 2 Financial Ratio</option>
+                      <option value="Chart / Price">Chart or Market Price</option>
+                      <option value="AI Analyst Brief">AI Analyst Brief / Product Screen</option>
+                      <option value="Other">Other Issue</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-tabular uppercase tracking-wider text-emerald-200/70 mb-1.5">What looks wrong or missing?</label>
+                    <textarea rows="4" maxLength={1000} required value={reportNote} onChange={(e) => setReportNote(e.target.value)} placeholder="Include the filing, ratio, or source link if you have one..." className="w-full px-3.5 py-2.5 rounded-xl border border-emerald-900/80 bg-[#080B09] text-white placeholder-emerald-100/35 focus:outline-none focus:border-[#D4AF37]" />
+                  </div>
+                  {reportFeedback && (
+                    <div className={`text-xs rounded-xl px-3.5 py-2.5 border ${reportFeedback.type === 'ok' ? 'bg-[#064E3B]/50 border-[#10B981]/50 text-emerald-100' : 'bg-red-950/60 border-red-500/45 text-red-200'}`}>
+                      {reportFeedback.msg}
+                    </div>
+                  )}
+                  <button type="submit" disabled={reportBusy} className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white font-semibold disabled:opacity-60">
+                    {reportBusy ? 'Submitting...' : 'Submit Report'}
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
+
           {onboardingOpen && (
             <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setOnboardingOpen(false)}>
               <div className="anim-fade w-full max-w-2xl bg-[#0B110E] border border-[#D4AF37]/45 rounded-3xl shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
@@ -5817,6 +6047,7 @@ HTML_PAGE = """<!DOCTYPE html>
                     <span className="px-2.5 py-1 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-emerald-200/70">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
                     <button onClick={() => toggleWatchlist(activeStock, activeEval)} className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-semibold transition-colors ${isWatched(activeStock.ticker) ? 'bg-[#D4AF37]/20 border-[#D4AF37]/75 text-[#F3DC8B]' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title={isWatched(activeStock.ticker) ? 'Remove from Watchlist' : 'Star to add to Watchlist'}><svg className="w-3.5 h-3.5 text-[#D4AF37]" fill={isWatched(activeStock.ticker) ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg> {isWatched(activeStock.ticker) ? 'Watching' : 'Watch'}</button>
                     <button onClick={handleCopyShareLink} className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border font-semibold transition-colors ${copiedLink ? 'bg-[#064E3B]/75 border-[#10B981]/60 text-emerald-200' : 'bg-[#0F1612] hover:bg-[#064E3B]/50 border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100'}`} title="Copy shareable link to this stock"><UiIcon name={copiedLink ? 'check' : 'external-link'} className="w-3.5 h-3.5 text-[#D4AF37]" /> {copiedLink ? 'Link Copied' : 'Share Link'}</button>
+                    <button onClick={openReportModal} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-amber-950/50 border border-emerald-800/70 hover:border-[#D4AF37]/50 text-emerald-100/85 hover:text-[#F3DC8B] font-semibold transition-colors" title="Flag a ratio, receipt, or verdict issue">⚑ Flag Data</button>
                     <button onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/40 text-[#E9CE73] font-semibold transition-colors disabled:opacity-65" title="Bypass cache and re-run live audit"><UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} /> {isLoading ? 'Auditing...' : 'Re-Audit'}</button>
                   </div>
                 </div>
