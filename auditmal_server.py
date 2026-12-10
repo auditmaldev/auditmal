@@ -1310,8 +1310,11 @@ class TickerbotClient:
         if not self.api_key:
             raise TickerbotError(401, "Missing TICKERBOT_API_KEY in server .env")
         url = f"{TICKERBOT_BASE_URL}{path}"
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            resp = await client.request(method, url, headers=self.headers, **kwargs)
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.request(method, url, headers=self.headers, **kwargs)
+        except httpx.HTTPError as exc:
+            raise TickerbotError(503, f"Upstream data provider temporarily unavailable: {exc}")
 
         if resp.status_code == 401:
             raise TickerbotError(401, "Invalid or missing Bearer token")
@@ -5810,8 +5813,8 @@ HTML_PAGE = """<!DOCTYPE html>
         return () => clearTimeout(timer);
       }, []);
 
-      const dismissDisclaimer = () => { setDisclaimerDismissed(true); sessionStorage.setItem('disclaimerDismissed', 'true'); };
-      const reopenDisclaimer = () => { setDisclaimerDismissed(false); sessionStorage.removeItem('disclaimerDismissed'); };
+      const dismissDisclaimer = () => { setDisclaimerDismissed(true); try { sessionStorage.setItem('disclaimerDismissed', 'true'); } catch (_) {} };
+      const reopenDisclaimer = () => { setDisclaimerDismissed(false); try { sessionStorage.removeItem('disclaimerDismissed'); } catch (_) {} };
 
       const syncUrl = useCallback((view, ticker, mode, replace = false) => {
         try {
@@ -6753,11 +6756,11 @@ HTML_PAGE = """<!DOCTYPE html>
                           <tr key={h.ticker} className="hover:bg-[#064E3B]/20 transition-colors">
                             <td className="py-3 pl-4 pr-2"><button onClick={() => handleSelectTicker(h.ticker)} className="font-bold text-[#E9CE73] hover:underline">{h.ticker}</button><div className="text-[11px] font-sans text-emerald-100/55 truncate max-w-[130px]">{h.company_name}</div></td>
                             <td className="py-3 px-2 text-right">{h.shares}</td>
-                            <td className="py-3 px-2 text-right">${h.current_price.toFixed(2)}</td>
-                            <td className="py-3 px-2 text-right font-semibold text-white">${h.market_value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-                            <td className={`py-3 px-2 text-right font-semibold ${h.unrealized_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{h.unrealized_pnl >= 0 ? '+' : ''}${h.unrealized_pnl.toFixed(2)}<span className="block text-[10px] opacity-75">{h.unrealized_pnl_pct.toFixed(1)}%</span></td>
-                            <td className="py-3 px-2"><span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${statusBadgeClasses(h.compliance_status)}`}>{h.compliance_status.replace(/_/g, ' ')}</span></td>
-                            <td className="py-3 px-2 text-right text-[#E9CE73] font-semibold">${h.tathir_due.toFixed(2)}<span className="block text-[10px] text-emerald-100/45">{h.impure_revenue_pct != null ? `${h.impure_revenue_pct.toFixed(2)}%` : 'N/A'}</span></td>
+                            <td className="py-3 px-2 text-right">${Number(h.current_price || 0).toFixed(2)}</td>
+                            <td className="py-3 px-2 text-right font-semibold text-white">${Number(h.market_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                            <td className={`py-3 px-2 text-right font-semibold ${Number(h.unrealized_pnl || 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{Number(h.unrealized_pnl || 0) >= 0 ? '+' : ''}${Number(h.unrealized_pnl || 0).toFixed(2)}<span className="block text-[10px] opacity-75">{Number(h.unrealized_pnl_pct || 0).toFixed(1)}%</span></td>
+                            <td className="py-3 px-2"><span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${statusBadgeClasses(h.compliance_status)}`}>{(h.compliance_status || 'PENDING').replace(/_/g, ' ')}</span></td>
+                            <td className="py-3 px-2 text-right text-[#E9CE73] font-semibold">${Number(h.tathir_due || 0).toFixed(2)}<span className="block text-[10px] text-emerald-100/45">{Number.isFinite(h.impure_revenue_pct) ? `${h.impure_revenue_pct.toFixed(2)}%` : 'N/A'}</span></td>
                             <td className="py-3 pr-3 text-right"><button onClick={() => handleDeleteHolding(h.ticker)} className="text-emerald-100/40 hover:text-red-400 font-bold px-1.5" title="Remove holding">✕</button></td>
                           </tr>
                         ))}
@@ -7757,7 +7760,7 @@ HTML_PAGE = """<!DOCTYPE html>
                       <div className="p-4 rounded-xl bg-[#0A120E] border border-emerald-800/60 space-y-1.5">
                         <div className="font-bold text-emerald-300">Tier 1 — Core Business &amp; Revenue Purity ({activeStock.tier1.status})</div>
                         <div><strong className="text-[#F3DC8B]">XBRL Citation:</strong> {activeStock.tier1.xbrlCitation}</div>
-                        <div className="font-tabular">Impure Income: {fmtUsd(activeStock.tier1.interestIncomeUsd)} ÷ Revenue: {fmtUsd(activeStock.tier1.totalRevenueUsd)} = {activeStock.tier1.impureRevenueRatioPct !== null ? activeStock.tier1.impureRevenueRatioPct.toFixed(2) + '%' : 'N/A'}</div>
+                        <div className="font-tabular">Impure Income: {fmtUsd(activeStock.tier1.interestIncomeUsd)} ÷ Revenue: {fmtUsd(activeStock.tier1.totalRevenueUsd)} = {Number.isFinite(activeStock.tier1.impureRevenueRatioPct) ? activeStock.tier1.impureRevenueRatioPct.toFixed(2) + '%' : 'N/A'}</div>
                       </div>
                       <div className="p-4 rounded-xl bg-[#0A1415] border border-teal-800/60 space-y-1.5 font-tabular">
                         <div className="font-sans font-bold text-teal-300">Tier 2 — Balance Sheet Riba &amp; Cash ({activeStock.tier2.status})</div>
@@ -7768,7 +7771,7 @@ HTML_PAGE = """<!DOCTYPE html>
                       <div className="p-4 rounded-xl bg-[#15120A] border border-[#D4AF37]/40 space-y-1.5">
                         <div className="font-bold text-[#F3DC8B]">Tier 3 — Defense, PAC &amp; Geopolitics ({policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus})</div>
                         <div><strong>Kinetic Weapons (SIPRI / PSC 10–14):</strong> {activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'FLAGGED (0% Cap)' : 'Clear'}</div>
-                        <div><strong>DoD Dual-Use Cloud/IT:</strong> {activeStock.tier3.dodRatioPct.toFixed(2)}% ({fmtUsd(activeStock.tier3.dodAwardsUsd)}, Cap &lt;1.00%)</div>
+                        <div><strong>DoD Dual-Use Cloud/IT:</strong> {Number(activeStock.tier3?.dodRatioPct || 0).toFixed(2)}% ({fmtUsd(activeStock.tier3?.dodAwardsUsd)}, Cap &lt;1.00%)</div>
                         <div><strong>PAC / Lobbying (4-Yr):</strong> {activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'FLAGGED' : 'Clear'}</div>
                         <div><strong>Geopolitical / AI Screen:</strong> {activeStock.tier3.geopoliticalFlag ? activeStock.tier3.geopoliticalFlag.summary : (currentReview.aiGeopoliticalFlag || 'Clear')}</div>
                       </div>
@@ -7777,7 +7780,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
                   {expandedTile === 'entities' && (
                     <div className="space-y-2.5">
-                      {activeStock.tier3.subsidiaries.map((sub, idx) => (
+                      {(activeStock.tier3?.subsidiaries || []).map((sub, idx) => (
                         <div key={idx} className="p-3.5 rounded-xl bg-[#080C12] border border-blue-900/50 flex items-center justify-between gap-3">
                           <div>
                             <div className="text-sm font-semibold text-white">{sub.name}</div>

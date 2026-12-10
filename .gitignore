@@ -1,5 +1,7 @@
 .env
+.auditmal_pepper
 *.db
 *.bak
 __pycache__/
 .DS_Store
+gemini-code-*

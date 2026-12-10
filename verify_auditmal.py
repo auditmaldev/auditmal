@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""
+AuditMAL Pre-Commit & Repo Verification Suite.
+
+Runs fast, zero-network checks across:
+  1. Python syntax compilation
+  2. Frontend JS/JSX static audit (refs, handlers, setters, ErrorBoundary, null guards)
+  3. Frontend <-> Backend API route contract alignment
+  4. Foreign ADR FX fallback & IFRS conversion helpers
+  5. End-to-end FastAPI TestClient route, auth, CSRF, username, portfolio, and report tests
+"""
+import os
+import py_compile
+import re
+import shutil
+import sys
+import tempfile
+import uuid
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+SERVER_FILE = os.path.join(ROOT, "auditmal_server.py")
+sys.path.insert(0, ROOT)
+
+
+def main() -> int:
+    failures = []
+
+    def check(name: str, cond: bool, detail: str = "") -> None:
+        if cond:
+            print(f"  [PASS] {name}")
+        else:
+            print(f"  [FAIL] {name}: {detail}")
+            failures.append((name, detail))
+
+    print("1. Python compilation")
+    try:
+        py_compile.compile(SERVER_FILE, doraise=True)
+        check("py_compile auditmal_server.py", True)
+    except Exception as exc:
+        check("py_compile auditmal_server.py", False, str(exc))
+        return 1
+
+    import auditmal_server
+    from fastapi.testclient import TestClient
+
+    html = auditmal_server.HTML_PAGE
+    m = re.search(r'<script type="text/babel">(.*?)</script>', html, re.S)
+    check("Babel script block present", bool(m))
+    js = m.group(1) if m else ""
+    js_lines = js.splitlines()
+
+    print("\n2. Frontend JS/JSX static audit")
+    declared_refs = set(re.findall(r'\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*Ref)\s*=\s*useRef', js))
+    used_refs = set(re.findall(r'\b([A-Za-z_$][A-Za-z0-9_$]*Ref)\b', js)) - {"useRef"}
+    undeclared_refs = sorted(used_refs - declared_refs)
+    check("All *Ref variables declared", not undeclared_refs, f"undeclared={undeclared_refs}")
+
+    curr_refs = set(re.findall(r'\b([A-Za-z_$][A-Za-z0-9_$]*)\.current\b', js))
+    undeclared_curr = sorted(curr_refs - declared_refs)
+    check("All .current refs declared", not undeclared_curr, f"undeclared={undeclared_curr}")
+
+    decls = set(re.findall(r'\b(?:const|let|var|function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)', js))
+    for pat in (r'\b(?:const|let|var)\s*\[([^\]]+)\]', r'\b(?:const|let|var)\s*\{([^}]+)\}', r'\(([^()]{0,300})\)\s*(?:=>|\{)'):
+        for m2 in re.finditer(pat, js):
+            decls.update(re.findall(r'[A-Za-z_$][A-Za-z0-9_$]*', m2.group(1)))
+    for m2 in re.finditer(r'\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=>', js):
+        decls.add(m2.group(1))
+
+    missing_jsx_props = []
+    for idx, line in enumerate(js_lines, 1):
+        for m2 in re.finditer(r'\b(on[A-Z][A-Za-z]+|ref)=\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\}', line):
+            if m2.group(2) not in decls:
+                missing_jsx_props.append(f"script:{idx}:{m2.group(2)}")
+    check("All JSX event handlers & refs declared", not missing_jsx_props, str(missing_jsx_props))
+
+    missing_comps = sorted(c for c in set(re.findall(r'<([A-Z][A-Za-z0-9_]*)[\s/>]', js)) if c not in decls)
+    check("All JSX components declared", not missing_comps, str(missing_comps))
+    check("AppErrorBoundary wraps <App />", "class AppErrorBoundary extends React.Component" in js and "<AppErrorBoundary><App /></AppErrorBoundary>" in js)
+    check("TradingViewOHLCVChart try/catch guard", "catch (chartErr)" in js)
+
+    print("\n3. Frontend <-> Backend API route contract")
+    be_paths = {getattr(r, "path", "") for r in auditmal_server.app.routes}
+    fe_static_apis = sorted(
+        a for a in set(re.findall(r'/api/[a-zA-Z0-9_/-]+', js))
+        if not a.endswith("/") and a not in ("/api/stock", "/api/portfolio/holdings")
+    )
+    unmatched_apis = [a for a in fe_static_apis if a not in be_paths]
+    check("All static frontend /api/... routes exist in FastAPI", not unmatched_apis, f"unmatched={unmatched_apis}")
+
+    print("\n4. Foreign ADR FX fallback & cache version")
+    twd = auditmal_server._resolve_fx_to_usd("TWD", allow_yf=False)
+    eur = auditmal_server._resolve_fx_to_usd("EUR", allow_yf=False)
+    usd = auditmal_server._resolve_fx_to_usd("USD", allow_yf=False)
+    check("FX fallback TWD/EUR/USD valid", bool(twd and 0.02 < twd < 0.05 and eur and 0.9 < eur < 1.3 and usd == 1.0), f"TWD={twd}, EUR={eur}, USD={usd}")
+
+    print("\n5. End-to-end FastAPI TestClient suite")
+    tmp_dir = tempfile.mkdtemp(prefix="auditmal_verify_")
+    orig_user_db = auditmal_server.USER_DB_PATH
+    try:
+        auditmal_server.USER_DB_PATH = os.path.join(tmp_dir, "verify_users.db")
+        auditmal_server.init_user_db()
+        client = TestClient(auditmal_server.app, raise_server_exceptions=False)
+
+        for path in [
+            "/",
+            "/stock/AAPL",
+            "/stock/TSM",
+            "/favicon.svg",
+            "/api/health",
+            "/api/approved",
+            "/api/market/heatmap?mode=standard",
+            "/api/market/heatmap?mode=compliant",
+            "/api/ask/quota",
+            "/api/whitepaper/pdf",
+            "/api/search?q=TSM",
+            "/api/stock/TSM/chart?tf=1Y",
+            "/api/stock/TSM/news?name=TSMC",
+        ]:
+            r = client.get(path)
+            check(f"GET {path}", r.status_code == 200, f"status={r.status_code}")
+
+        # /api/discovery and /api/stock/TSM should never return 500 even when offline
+        r_disc = client.get("/api/discovery")
+        check("GET /api/discovery (no 500)", r_disc.status_code != 500, f"status={r_disc.status_code}")
+        r_tsm = client.get("/api/stock/TSM")
+        check("GET /api/stock/TSM (no 500)", r_tsm.status_code != 500, f"status={r_tsm.status_code}")
+
+        # Full CSRF-protected auth + username + portfolio + report lifecycle
+        csrf = client.cookies.get(auditmal_server.CSRF_COOKIE_NAME, "")
+        hdrs = {"X-CSRF-Token": csrf} if csrf else {}
+        uname = f"usr_{uuid.uuid4().hex[:6]}"
+        email = f"{uname}@example.com"
+        pw = "StrongTestPass1234!"
+
+        r_up = client.post("/api/auth/signup", json={"email": email, "password": pw, "username": uname}, headers=hdrs)
+        check("POST /api/auth/signup", r_up.status_code == 200 and r_up.json().get("user", {}).get("username") == uname, f"status={r_up.status_code} body={r_up.text[:120]}")
+
+        csrf = client.cookies.get(auditmal_server.CSRF_COOKIE_NAME, csrf)
+        hdrs = {"X-CSRF-Token": csrf} if csrf else {}
+
+        r_dup_e = client.post("/api/auth/signup", json={"email": email.upper(), "password": pw, "username": f"u2_{uuid.uuid4().hex[:5]}"}, headers=hdrs)
+        check("Duplicate email blocked", r_dup_e.status_code in (400, 409), f"status={r_dup_e.status_code}")
+
+        r_dup_u = client.post("/api/auth/signup", json={"email": f"other_{uuid.uuid4().hex[:5]}@example.com", "password": pw, "username": uname.upper()}, headers=hdrs)
+        check("Duplicate username blocked", r_dup_u.status_code in (400, 409), f"status={r_dup_u.status_code}")
+
+        r_me = client.get("/api/auth/me")
+        check("GET /api/auth/me (authenticated)", r_me.status_code == 200 and r_me.json().get("authenticated") is True, r_me.text[:120])
+
+        new_uname = f"new_{uuid.uuid4().hex[:6]}"
+        r_un = client.post("/api/auth/username", json={"username": new_uname}, headers=hdrs)
+        check("POST /api/auth/username", r_un.status_code == 200 and r_un.json().get("user", {}).get("username") == new_uname, f"status={r_un.status_code} body={r_un.text[:120]}")
+
+        r_pf_add = client.post("/api/portfolio/holdings", json={"ticker": "TSM", "shares": 10, "avg_cost": 200.0, "dividends_received": 50.0}, headers=hdrs)
+        check("POST /api/portfolio/holdings", r_pf_add.status_code == 200 and len(r_pf_add.json().get("holdings", [])) == 1, f"status={r_pf_add.status_code} body={r_pf_add.text[:120]}")
+
+        r_pf_get = client.get("/api/portfolio")
+        check("GET /api/portfolio", r_pf_get.status_code == 200 and r_pf_get.json().get("summary", {}).get("count") == 1, f"status={r_pf_get.status_code}")
+
+        r_pf_del = client.delete("/api/portfolio/holdings/TSM", headers=hdrs)
+        check("DELETE /api/portfolio/holdings/TSM", r_pf_del.status_code == 200 and r_pf_del.json().get("summary", {}).get("count") == 0, f"status={r_pf_del.status_code}")
+
+        r_rep = client.post("/api/report", json={"ticker": "TSM", "category": "Financial Ratios", "note": "Verification test"}, headers=hdrs)
+        check("POST /api/report", r_rep.status_code == 200, f"status={r_rep.status_code}")
+
+        r_out = client.post("/api/auth/logout", headers=hdrs)
+        check("POST /api/auth/logout", r_out.status_code == 200, f"status={r_out.status_code}")
+
+        r_me2 = client.get("/api/auth/me")
+        check("GET /api/auth/me (logged out)", r_me2.status_code == 200 and r_me2.json().get("authenticated") is False, r_me2.text[:120])
+
+        csrf = client.cookies.get(auditmal_server.CSRF_COOKIE_NAME, csrf)
+        hdrs = {"X-CSRF-Token": csrf} if csrf else {}
+        r_in = client.post("/api/auth/login", json={"email": email, "password": pw}, headers=hdrs)
+        check("POST /api/auth/login", r_in.status_code == 200 and r_in.json().get("user", {}).get("username") == new_uname, f"status={r_in.status_code} body={r_in.text[:120]}")
+    finally:
+        auditmal_server.USER_DB_PATH = orig_user_db
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    print(f"\nVerification finished: {len(failures)} failure(s).")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
