@@ -3225,6 +3225,23 @@ HTML_PAGE = """<!DOCTYPE html>
     ::-webkit-scrollbar-track { background: #080B09; }
     ::-webkit-scrollbar-thumb { background: #1E3126; border-radius: 999px; }
     ::-webkit-scrollbar-thumb:hover { background: rgba(212, 175, 55, 0.5); }
+    .reveal-up {
+      opacity: 0;
+      transform: translateY(34px);
+      transition: opacity 0.85s cubic-bezier(0.22, 1, 0.36, 1), transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: opacity, transform;
+    }
+    .reveal-up.reveal-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    @keyframes floatSlow {
+      0%, 100% { transform: translateY(0px); }
+      50% { transform: translateY(7px); }
+    }
+    .float-slow {
+      animation: floatSlow 2.6s ease-in-out infinite;
+    }
   </style>
 </head>
 <body class="bg-[#080B09] text-[#E7EFEA] antialiased selection:bg-[#D4AF37]/30 selection:text-[#F3DC8B]">
@@ -4276,6 +4293,371 @@ HTML_PAGE = """<!DOCTYPE html>
             )}
           </div>
         </section>
+      );
+    }
+
+    function LandingShowcase({ currentUser, startOnboarding, enterDashboard, openWhitepaper, openAuthModal, onOpenVault, onSelectTicker }) {
+      const rootRef = useRef(null);
+      const scrollStageRef = useRef(null);
+      const [stageProgress, setStageProgress] = useState(0.18);
+      const [demoStock, setDemoStock] = useState('AMD');
+
+      useEffect(() => {
+        const container = rootRef.current;
+        if (!container || typeof IntersectionObserver === 'undefined') return;
+        const nodes = container.querySelectorAll('.reveal-up');
+        const io = new IntersectionObserver(
+          (entries) => {
+            entries.forEach((entry) => {
+              if (entry.isIntersecting) {
+                entry.target.classList.add('reveal-visible');
+              }
+            });
+          },
+          { threshold: 0.14, rootMargin: '0px 0px -40px 0px' }
+        );
+        nodes.forEach((n) => io.observe(n));
+        return () => io.disconnect();
+      }, []);
+
+      useEffect(() => {
+        let rafId = null;
+        const update = () => {
+          rafId = null;
+          const el = scrollStageRef.current;
+          if (!el) return;
+          const rect = el.getBoundingClientRect();
+          const vh = window.innerHeight || 800;
+          const total = Math.max(1, rect.height - vh * 0.55);
+          const passed = vh * 0.55 - rect.top;
+          const pct = Math.max(0, Math.min(1, passed / total));
+          setStageProgress(pct);
+        };
+        const onScroll = () => {
+          if (!rafId) rafId = window.requestAnimationFrame(update);
+        };
+        update();
+        window.addEventListener('scroll', onScroll, { passive: true });
+        window.addEventListener('resize', onScroll, { passive: true });
+        return () => {
+          if (rafId) window.cancelAnimationFrame(rafId);
+          window.removeEventListener('scroll', onScroll);
+          window.removeEventListener('resize', onScroll);
+        };
+      }, []);
+
+      const isMsft = demoStock === 'MSFT';
+      const p1 = Math.min(1, stageProgress / 0.34);
+      const p2 = Math.max(0, Math.min(1, (stageProgress - 0.30) / 0.34));
+      const p3 = Math.max(0, Math.min(1, (stageProgress - 0.64) / 0.32));
+
+      const tier1Score = (isMsft ? 34.0 : 34.4) * p1;
+      const tier2Score = (isMsft ? 34.2 : 34.0) * p2;
+      const tier3Raw = 27.0 * p3;
+      const hardGateTriggered = isMsft && p3 > 0.35;
+      const displayScore = hardGateTriggered ? 0.0 : (tier1Score + tier2Score + (isMsft ? 0 : tier3Raw));
+      const ringRadius = 112;
+      const ringCirc = 2 * Math.PI * ringRadius;
+      const ringDashOffset = ringCirc * (1 - Math.max(0, Math.min(100, displayScore)) / 100);
+      const activeTierIndex = stageProgress < 0.34 ? 1 : stageProgress < 0.66 ? 2 : 3;
+
+      const ringStroke = hardGateTriggered ? '#EF4444' : (p3 > 0.5 ? '#10B981' : '#D4AF37');
+      const statusLabel = hardGateTriggered
+        ? 'NON-COMPLIANT • TIER 3 HARD GATE'
+        : p3 > 0.65
+          ? 'COMPLIANT • ALL 3 TIERS CLEARED'
+          : activeTierIndex === 2
+            ? 'AUDITING TIER 2 • BALANCE SHEET RIBA'
+            : 'AUDITING TIER 1 • REVENUE PURITY';
+
+      const contrastRows = [
+        { sym: 'MSFT', name: 'Microsoft Corporation', other: 'Halal (Ratios Pass)', auditmal: 'Tier 3 Fail', reason: '1.42% DoD military cloud & $195k PAC disbursements', tone: 'red' },
+        { sym: 'NVDA', name: 'NVIDIA Corporation', other: 'Halal (Ratios Pass)', auditmal: 'Strict Flag • Std Pass', reason: 'Rule 3.1c sovereign R&D workforce threshold (12.2%)', tone: 'gold' },
+        { sym: 'AAPL', name: 'Apple Inc.', other: 'Halal (Ratios Pass)', auditmal: 'Strict Flag • Std Pass', reason: 'Rule 3.1c sovereign R&D capex threshold (>$100M)', tone: 'gold' },
+        { sym: 'AMD', name: 'Advanced Micro Devices', other: 'Halal', auditmal: '95.4 / 100 Strict Pass', reason: '0.94% impure rev • 1.02% debt • 0.08% DoD', tone: 'emerald' },
+        { sym: 'HIMS', name: 'Hims & Hers Health', other: 'Halal', auditmal: '96.1 / 100 Strict Pass', reason: '0.68% impure rev • 0.0% debt • 0.0% DoD', tone: 'emerald' },
+      ];
+
+      return (
+        <div ref={rootRef} className="relative overflow-x-clip">
+          {/* Ambient open radial glow (zero card borders) */}
+          <div className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-[900px] h-[520px] rounded-full opacity-25 blur-3xl" style={{ background: 'radial-gradient(circle, rgba(16,185,129,0.42) 0%, rgba(212,175,55,0.22) 45%, transparent 72%)' }} />
+
+          {/* 1. FULL-VIEWPORT OPEN EDITORIAL HERO */}
+          <section className="relative min-h-[78vh] flex flex-col items-center justify-center text-center px-4 py-14 sm:py-20 max-w-5xl mx-auto">
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-[0.06]">
+              <RubElHizbBrandMark size={420} />
+            </div>
+            <div className="relative z-10 space-y-7">
+              <div className="inline-flex items-center gap-2.5 text-[11px] font-tabular uppercase tracking-[0.26em] text-[#E9CE73]">
+                <span className="w-6 h-px bg-[#D4AF37]/60" />
+                <span>AAOIFI 21 / 59 • SEC EDGAR XBRL • TIER 3 ETHICS</span>
+                <span className="w-6 h-px bg-[#D4AF37]/60" />
+              </div>
+              <h1 className="font-luxury text-5xl sm:text-7xl lg:text-[5.25rem] font-bold text-[#F7F2E2] tracking-tight leading-[1.03]">
+                Beyond the Green Checkmark.
+                <span className="gold-text-grad block mt-2">Know What You Actually Own.</span>
+              </h1>
+              <p className="text-base sm:text-xl text-emerald-50/75 max-w-2xl mx-auto leading-relaxed font-light">
+                Mainstream halal screeners stop at debt and interest ratios. AuditMAL audits every stock across financial purity, balance-sheet Riba, and real-world military, PAC, and geopolitical receipts.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-4 pt-3">
+                <button
+                  type="button"
+                  onClick={startOnboarding}
+                  className="px-7 py-4 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] font-bold text-sm tracking-wide shadow-[0_12px_36px_rgba(212,175,55,0.3)] transition-all"
+                >
+                  Start 30-Second Setup →
+                </button>
+                <button
+                  type="button"
+                  onClick={enterDashboard}
+                  className="px-7 py-4 rounded-full bg-transparent hover:bg-[#064E3B]/45 border border-emerald-400/35 hover:border-[#D4AF37]/60 text-emerald-50 font-semibold text-sm transition-all"
+                >
+                  Open Screener Dashboard
+                </button>
+              </div>
+              <div className="pt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs">
+                <span className="text-emerald-200/45 font-tabular uppercase tracking-[0.18em] text-[10px]">Jump to live audit:</span>
+                {['MSFT', 'AMD', 'NVDA', 'HIMS', 'COST'].map((sym) => (
+                  <button
+                    key={sym}
+                    type="button"
+                    onClick={() => onSelectTicker(sym)}
+                    className="font-tabular font-semibold text-[#E9CE73] hover:text-white underline decoration-[#D4AF37]/35 hover:decoration-white underline-offset-4 transition-colors"
+                  >
+                    {sym}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="mt-14 sm:mt-20 flex flex-col items-center gap-2 text-[10px] font-tabular uppercase tracking-[0.22em] text-emerald-200/45 float-slow">
+              <span>Scroll to watch a 3-tier audit unfold</span>
+              <span className="text-[#D4AF37] text-sm">↓</span>
+            </div>
+          </section>
+
+          {/* 2. APPLE-STYLE STICKY SCROLL-DRIVEN COMPLIANCE AUDIT */}
+          <section ref={scrollStageRef} className="relative max-w-6xl mx-auto px-4 py-12 sm:py-20 border-t border-emerald-900/40">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-16 items-start">
+              {/* Sticky Floating Gauge (Zero Box Borders) */}
+              <div className="lg:col-span-5 lg:sticky lg:top-28 flex flex-col items-center text-center py-4 space-y-6">
+                <div className="inline-flex items-center gap-1 p-1 rounded-full border border-emerald-800/70 bg-[#080B09]/70 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setDemoStock('AMD')}
+                    className={`px-4 py-1.5 rounded-full font-tabular font-semibold transition-all ${!isMsft ? 'bg-[#064E3B] text-[#F3DC8B]' : 'text-emerald-100/60 hover:text-white'}`}
+                  >
+                    AMD • Strict Pass
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDemoStock('MSFT')}
+                    className={`px-4 py-1.5 rounded-full font-tabular font-semibold transition-all ${isMsft ? 'bg-red-950/90 text-red-200' : 'text-emerald-100/60 hover:text-white'}`}
+                  >
+                    MSFT • Tier 3 Flag
+                  </button>
+                </div>
+
+                <div className="relative w-64 h-64 sm:w-72 sm:h-72 flex items-center justify-center">
+                  <div className="absolute inset-4 rounded-full blur-2xl opacity-30 transition-colors duration-500" style={{ background: hardGateTriggered ? 'radial-gradient(circle, rgba(239,68,68,0.6), transparent 70%)' : 'radial-gradient(circle, rgba(16,185,129,0.55), transparent 70%)' }} />
+                  <svg className="w-full h-full -rotate-90" viewBox="0 0 260 260">
+                    <circle cx="130" cy="130" r={ringRadius} fill="none" stroke="rgba(16,185,129,0.12)" strokeWidth="10" />
+                    <circle
+                      cx="130"
+                      cy="130"
+                      r={ringRadius}
+                      fill="none"
+                      stroke={ringStroke}
+                      strokeWidth="10"
+                      strokeLinecap="round"
+                      strokeDasharray={ringCirc}
+                      strokeDashoffset={ringDashOffset}
+                      style={{ transition: 'stroke-dashoffset 0.14s linear, stroke 0.4s ease' }}
+                    />
+                  </svg>
+                  <div className="absolute inset-0 flex flex-col items-center justify-center">
+                    <span className="font-tabular text-[11px] uppercase tracking-[0.22em] text-emerald-200/60">{demoStock}</span>
+                    <span className={`font-tabular text-5xl sm:text-6xl font-bold tracking-tight transition-colors duration-300 ${hardGateTriggered ? 'text-red-400' : 'text-[#F7F2E2]'}`}>
+                      {displayScore.toFixed(1)}
+                    </span>
+                    <span className="font-tabular text-xs text-emerald-200/50 mt-0.5">OUT OF 100</span>
+                  </div>
+                </div>
+
+                <div className={`font-tabular text-[11px] uppercase tracking-[0.18em] font-semibold transition-colors duration-300 ${hardGateTriggered ? 'text-red-400' : p3 > 0.65 ? 'text-emerald-300' : 'text-[#E9CE73]'}`}>
+                  {statusLabel}
+                </div>
+
+                {/* Live Animated Sub-Tier Bars */}
+                <div className="w-full max-w-xs space-y-3 text-left font-tabular text-[11px]">
+                  <div>
+                    <div className="flex justify-between text-emerald-100/75 mb-1">
+                      <span>Tier 1 • Revenue Purity</span>
+                      <span>{tier1Score.toFixed(1)} / 35</span>
+                    </div>
+                    <div className="h-1 w-full bg-emerald-950 rounded-full overflow-hidden">
+                      <div className="h-full bg-[#10B981] rounded-full transition-all duration-150" style={{ width: `${(tier1Score / 35) * 100}%` }} />
+                    </div>
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-emerald-100/75 mb-1">
+                      <span>Tier 2 • Balance Sheet Riba</span>
+                      <span>{tier2Score.toFixed(1)} / 35</span>
+                    </div>
+                    <div className="h-1 w-full bg-emerald-950 rounded-full overflow-hidden">
+                      <div className="h-full bg-[#D4AF37] rounded-full transition-all duration-150" style={{ width: `${(tier2Score / 35) * 100}%` }} />
+                    </div>
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-emerald-100/75 mb-1">
+                      <span>Tier 3 • Defense, PAC &amp; Geo</span>
+                      <span className={hardGateTriggered ? 'text-red-400 font-bold' : ''}>
+                        {hardGateTriggered ? 'HARD GATE' : `${(isMsft ? 0 : tier3Raw).toFixed(1)} / 30`}
+                      </span>
+                    </div>
+                    <div className="h-1 w-full bg-emerald-950 rounded-full overflow-hidden">
+                      <div className={`h-full rounded-full transition-all duration-150 ${hardGateTriggered ? 'bg-red-500' : 'bg-[#F3DC8B]'}`} style={{ width: `${hardGateTriggered ? 100 : ((isMsft ? 0 : tier3Raw) / 30) * 100}%` }} />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Open Narrative Beats (Scrolls Past Sticky Gauge) */}
+              <div className="lg:col-span-7 space-y-24 sm:space-y-32 py-4 sm:py-10">
+                <div className={`transition-opacity duration-500 space-y-4 ${activeTierIndex === 1 ? 'opacity-100' : 'opacity-45'}`}>
+                  <div className="font-tabular text-xs uppercase tracking-[0.22em] text-[#10B981]">01 / Tier One — 35 Points</div>
+                  <h2 className="font-luxury text-3xl sm:text-5xl font-bold text-[#F7F2E2] leading-tight">
+                    Revenue Purity &amp; Hidden Interest.
+                  </h2>
+                  <p className="text-sm sm:text-base text-emerald-100/75 leading-relaxed max-w-xl">
+                    Zero core tolerance for Riba banking, commercial insurance, alcohol, gambling, tobacco, pork, or adult media. Incidental impure and interest income must stay strictly below <strong className="text-white">5.00%</strong>—verified against SEC EDGAR XBRL filings and an AI product-catalog audit.
+                  </p>
+                  <div className="pt-2 font-tabular text-xs text-[#E9CE73]">
+                    {isMsft ? 'MSFT: 0.72% impure revenue — passes Tier 1.' : 'AMD: 0.94% impure revenue — passes Tier 1.'}
+                  </div>
+                </div>
+
+                <div className={`transition-opacity duration-500 space-y-4 pt-10 border-t border-emerald-900/40 ${activeTierIndex === 2 ? 'opacity-100' : 'opacity-45'}`}>
+                  <div className="font-tabular text-xs uppercase tracking-[0.22em] text-[#D4AF37]">02 / Tier Two — 35 Points</div>
+                  <h2 className="font-luxury text-3xl sm:text-5xl font-bold text-[#F7F2E2] leading-tight">
+                    Balance Sheet Riba, Measured Properly.
+                  </h2>
+                  <p className="text-sm sm:text-base text-emerald-100/75 leading-relaxed max-w-xl">
+                    Interest-bearing debt and cash + marketable securities must each remain under <strong className="text-white">30.00%</strong> of the trailing 36-Month Average Market Cap, excluding ASC 842 operating lease liabilities as Ijarah.
+                  </p>
+                  <div className="pt-2 font-tabular text-xs text-[#E9CE73]">
+                    {isMsft ? 'MSFT: 2.4% debt ratio — passes Tier 2. Most apps stop here.' : 'AMD: 1.02% debt • 2.1% cash — passes Tier 2 cleanly.'}
+                  </div>
+                </div>
+
+                <div className={`transition-opacity duration-500 space-y-4 pt-10 border-t border-emerald-900/40 ${activeTierIndex === 3 ? 'opacity-100' : 'opacity-45'}`}>
+                  <div className={`font-tabular text-xs uppercase tracking-[0.22em] ${isMsft ? 'text-red-400' : 'text-[#F3DC8B]'}`}>03 / Tier Three — 30 Points &amp; Hard Gates</div>
+                  <h2 className="font-luxury text-3xl sm:text-5xl font-bold text-[#F7F2E2] leading-tight">
+                    {isMsft ? 'Where Mainstream Screeners Look Away.' : 'Defense, PAC & Geopolitical Receipts.'}
+                  </h2>
+                  <p className="text-sm sm:text-base text-emerald-100/75 leading-relaxed max-w-xl">
+                    AuditMAL enforces a 0% gate on SIPRI arms makers, kinetic weapons, occupation surveillance, and anti-Islamic PAC/lobbying (4-year OpenFEC &amp; Senate LDA), plus a &lt;1.00% dual-use DoD contract cap.
+                  </p>
+                  <div className={`pt-2 font-tabular text-xs ${isMsft ? 'text-red-300' : 'text-emerald-300'}`}>
+                    {isMsft
+                      ? 'MSFT: 1.42% DoD military cloud + $195k PAC disbursements → Instant 0.0 / 100 Hard Gate.'
+                      : 'AMD: 0.08% DoD • SIPRI Clear • PAC Clear → 95.4 / 100 Strict Compliant.'}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* 3. OPEN TYPOGRAPHIC LEDGER (ZERO BOXES) */}
+          <section className="reveal-up max-w-5xl mx-auto px-4 py-16 sm:py-24 border-t border-emerald-900/40 space-y-10">
+            <div className="max-w-2xl space-y-3">
+              <div className="font-tabular text-[11px] uppercase tracking-[0.22em] text-[#E9CE73]">Side-by-Side Reality</div>
+              <h2 className="font-luxury text-3xl sm:text-5xl font-bold text-[#F7F2E2] leading-tight">
+                See where standard screeners stop—and where AuditMAL goes deeper.
+              </h2>
+            </div>
+
+            <div className="divide-y divide-emerald-900/45 border-y border-emerald-900/45">
+              {contrastRows.map((row) => (
+                <button
+                  key={row.sym}
+                  type="button"
+                  onClick={() => onSelectTicker(row.sym)}
+                  className="w-full py-5 sm:py-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left group hover:bg-[#064E3B]/15 px-2 transition-colors"
+                >
+                  <div className="flex items-baseline gap-4 min-w-0">
+                    <span className="font-tabular text-xl sm:text-2xl font-bold text-[#F3DC8B] w-16 shrink-0 group-hover:text-white transition-colors">{row.sym}</span>
+                    <div className="min-w-0">
+                      <div className="text-sm sm:text-base font-semibold text-white">{row.name}</div>
+                      <div className="text-xs text-emerald-100/60 mt-0.5">{row.reason}</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-4 sm:gap-6 shrink-0 font-tabular text-xs pl-20 sm:pl-0">
+                    <span className="text-emerald-200/45 hidden md:inline">{row.other}</span>
+                    <span className={`font-semibold ${row.tone === 'red' ? 'text-red-400' : row.tone === 'gold' ? 'text-[#F3DC8B]' : 'text-emerald-300'}`}>
+                      {row.auditmal} →
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* 4. OPEN FINALE — VAULT, TATHIR & CTA */}
+          <section className="reveal-up max-w-5xl mx-auto px-4 py-16 sm:py-24 border-t border-emerald-900/40 text-center space-y-12">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-8 font-tabular">
+              <div>
+                <div className="text-3xl sm:text-4xl font-bold text-[#F3DC8B]">$0</div>
+                <div className="text-xs font-sans text-emerald-100/60 mt-1">Core Stock Screening</div>
+              </div>
+              <div>
+                <div className="text-3xl sm:text-4xl font-bold text-emerald-300">SEC + FEC</div>
+                <div className="text-xs font-sans text-emerald-100/60 mt-1">Primary Filing Receipts</div>
+              </div>
+              <div>
+                <div className="text-3xl sm:text-4xl font-bold text-white">Tathir</div>
+                <div className="text-xs font-sans text-emerald-100/60 mt-1">Auto Dividend Purification</div>
+              </div>
+              <div>
+                <div className="text-3xl sm:text-4xl font-bold text-emerald-200">Argon2id</div>
+                <div className="text-xs font-sans text-emerald-100/60 mt-1">Private Portfolio Vault</div>
+              </div>
+            </div>
+
+            <div className="max-w-2xl mx-auto space-y-5">
+              <h2 className="font-luxury text-4xl sm:text-5xl font-bold text-[#F7F2E2] leading-tight">
+                Ready to audit your portfolio?
+              </h2>
+              <p className="text-sm sm:text-base text-emerald-100/70 leading-relaxed">
+                No $49/month paywall and zero ad networks. Start screening free right now, or open a private vault to track holdings and combined Tathir purification.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
+                <button
+                  type="button"
+                  onClick={enterDashboard}
+                  className="px-7 py-4 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] font-bold text-sm shadow-lg transition-all"
+                >
+                  Enter Screener Dashboard →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => currentUser ? onOpenVault() : openAuthModal('signup')}
+                  className="px-7 py-4 rounded-full border border-emerald-400/35 hover:border-[#D4AF37]/60 text-emerald-50 hover:bg-[#064E3B]/40 font-semibold text-sm transition-all"
+                >
+                  {currentUser ? 'Open My Portfolio Vault' : 'Create Free Vault Account'}
+                </button>
+                <button
+                  type="button"
+                  onClick={openWhitepaper}
+                  className="px-5 py-4 text-sm font-semibold text-[#E9CE73] hover:text-white transition-colors"
+                >
+                  Read Whitepaper ↗
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
       );
     }
 
@@ -5747,173 +6129,18 @@ HTML_PAGE = """<!DOCTYPE html>
           <main className="relative z-10 w-full max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 flex-1">
             {apiError && <div className="bg-amber-950/50 border border-[#D4AF37]/50 rounded-xl px-4 py-2.5 text-xs text-[#F3DC8B]"><strong className="mr-1.5">Notice:</strong>{apiError}</div>}
             {activeView === 'landing' ? (
-              <div className="space-y-8 anim-fade max-w-6xl mx-auto py-2 sm:py-6">
-                <section className="obsidian-card-gold rounded-3xl p-7 sm:p-12 relative overflow-hidden">
-                  <div className="absolute -right-12 -top-12 opacity-10 pointer-events-none"><RubElHizbBrandMark size={280} /></div>
-                  <div className="relative z-10 max-w-3xl space-y-6">
-                    <span className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#064E3B]/70 border border-[#D4AF37]/45 text-[#F3DC8B] text-[11px] font-tabular uppercase tracking-[0.18em]">
-                      AAOIFI 21 / 59 • SEC EDGAR XBRL • TIER 3 ETHICS
-                    </span>
-                    <h1 className="font-luxury text-4xl sm:text-6xl font-bold text-[#F7F2E2] tracking-tight leading-[1.08]">
-                      Beyond the Green Checkmark. <span className="gold-text-grad block mt-1">Know What You Actually Own.</span>
-                    </h1>
-                    <p className="text-sm sm:text-lg text-emerald-50/80 leading-relaxed max-w-2xl">
-                      Mainstream halal screeners stop at debt and interest ratios. AuditMAL audits every stock across three transparent tiers—financial purity, balance-sheet Riba, and real-world military, PAC, and geopolitical receipts.
-                    </p>
-                    <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <button
-                        type="button"
-                        onClick={startOnboarding}
-                        className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] font-bold text-sm shadow-[0_10px_30px_rgba(212,175,55,0.28)] transition-all"
-                      >
-                        Start 30-Second Setup →
-                      </button>
-                      <button
-                        type="button"
-                        onClick={enterDashboard}
-                        className="px-6 py-3.5 rounded-2xl bg-[#064E3B]/70 hover:bg-[#064E3B] border border-[#10B981]/45 text-emerald-50 font-semibold text-sm transition-all"
-                      >
-                        Open Screener Dashboard
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setWhitepaperOpen(true)}
-                        className="px-5 py-3.5 rounded-2xl bg-[#080B09]/80 hover:bg-[#0F1612] border border-[#D4AF37]/35 text-[#E9CE73] font-semibold text-sm transition-all"
-                      >
-                        Read Whitepaper
-                      </button>
-                    </div>
-                    <div className="pt-3 flex flex-wrap items-center gap-2 text-xs">
-                      <span className="text-emerald-200/55 font-tabular uppercase tracking-wider text-[10px] mr-1">Try a live audit:</span>
-                      {[
-                        { sym: 'MSFT', hint: 'Tier 3 Flagged' },
-                        { sym: 'AMD', hint: 'Strict Pass' },
-                        { sym: 'NVDA', hint: 'Strict vs Std' },
-                        { sym: 'HIMS', hint: 'Strict Pass' },
-                        { sym: 'COST', hint: 'Tathir Calc' },
-                      ].map((q) => (
-                        <button
-                          key={q.sym}
-                          type="button"
-                          onClick={() => {
-                            try { localStorage.setItem('auditmal_onboarded_v1', 'true'); } catch (_) {}
-                            handleSelectTicker(q.sym);
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#080B09]/90 hover:bg-[#064E3B]/50 border border-emerald-900/80 hover:border-[#D4AF37]/60 text-emerald-100 transition-all"
-                        >
-                          <span className="font-tabular font-bold text-[#F3DC8B]">{q.sym}</span>
-                          <span className="text-[10px] text-emerald-200/55">{q.hint}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </section>
-
-                <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-                  <div className="obsidian-card rounded-3xl p-6 sm:p-7 space-y-4">
-                    <div className="text-[10px] font-tabular uppercase tracking-[0.18em] text-red-300/80">The Blind Spot in Mainstream Screeners</div>
-                    <h2 className="font-luxury text-2xl font-bold text-white">Why Other Apps Say "Halal" on Companies With Military &amp; PAC Ties</h2>
-                    <p className="text-xs sm:text-sm text-emerald-100/75 leading-relaxed">
-                      Conventional halal apps check debt-to-market-cap and interest income—then hand out a green badge. They miss dual-use military cloud contracts, surveillance complicity, and 4-year PAC lobbying disbursements.
-                    </p>
-                    <div className="space-y-2.5 pt-1 text-xs">
-                      <div className="flex items-center justify-between p-3 rounded-xl bg-[#080B09] border border-emerald-900/60">
-                        <div>
-                          <span className="font-tabular font-bold text-white">MSFT</span>
-                          <span className="text-emerald-100/60 ml-2">Microsoft Corp.</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="px-2 py-0.5 rounded-md bg-emerald-950/80 text-emerald-300/70 text-[10px] line-through">Other Apps: Halal</span>
-                          <span className="px-2 py-0.5 rounded-md bg-red-950/80 border border-red-500/40 text-red-300 font-semibold text-[10px]">AuditMAL: Tier 3 Fail</span>
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between p-3 rounded-xl bg-[#080B09] border border-emerald-900/60">
-                        <div>
-                          <span className="font-tabular font-bold text-white">NVDA</span>
-                          <span className="text-emerald-100/60 ml-2">NVIDIA Corp.</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="px-2 py-0.5 rounded-md bg-amber-950/70 border border-[#D4AF37]/40 text-[#F3DC8B] font-semibold text-[10px]">Standard Pass • Strict Flag</span>
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between p-3 rounded-xl bg-[#080B09] border border-emerald-900/60">
-                        <div>
-                          <span className="font-tabular font-bold text-white">AMD / HIMS</span>
-                          <span className="text-emerald-100/60 ml-2">Strict-Cleared Peers</span>
-                        </div>
-                        <span className="px-2 py-0.5 rounded-md bg-[#064E3B]/70 border border-[#10B981]/45 text-emerald-200 font-semibold text-[10px]">All 3 Tiers Pass</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="obsidian-card rounded-3xl p-6 sm:p-7 flex flex-col justify-between space-y-5">
-                    <div className="space-y-3">
-                      <div className="text-[10px] font-tabular uppercase tracking-[0.18em] text-[#E9CE73]">Built for Everyday Investors</div>
-                      <h2 className="font-luxury text-2xl font-bold text-white">Private Portfolio Vault &amp; Automatic Tathir Purification</h2>
-                      <p className="text-xs sm:text-sm text-emerald-100/75 leading-relaxed">
-                        No $49/month terminal paywall and zero ad networks. Screen any US stock free with no sign-up, or unlock a private encrypted vault to track holdings, live P&amp;L, compliant portfolio weight, and exact dividend purification due.
-                      </p>
-                    </div>
-                    <div className="grid grid-cols-3 gap-2.5 text-center font-tabular">
-                      <div className="p-3 rounded-xl bg-[#080B09] border border-emerald-900/60">
-                        <div className="text-lg font-bold text-[#F3DC8B]">3 Tiers</div>
-                        <div className="text-[10px] text-emerald-200/60 font-sans mt-0.5">100-pt Audit Ledger</div>
-                      </div>
-                      <div className="p-3 rounded-xl bg-[#080B09] border border-emerald-900/60">
-                        <div className="text-lg font-bold text-emerald-300">SEC + FEC</div>
-                        <div className="text-[10px] text-emerald-200/60 font-sans mt-0.5">Primary Filings</div>
-                      </div>
-                      <div className="p-3 rounded-xl bg-[#080B09] border border-emerald-900/60">
-                        <div className="text-lg font-bold text-white">Argon2id</div>
-                        <div className="text-[10px] text-emerald-200/60 font-sans mt-0.5">Private Vault Auth</div>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-3">
-                      <button
-                        type="button"
-                        onClick={() => currentUser ? (enterDashboard(), setPortfolioOpen(true)) : openAuthModal('signup')}
-                        className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white text-xs font-semibold"
-                      >
-                        {currentUser ? 'Open My Portfolio Vault' : 'Create Free Vault Account'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={enterDashboard}
-                        className="py-2.5 px-4 rounded-xl bg-[#080B09] hover:bg-[#0F1612] border border-[#D4AF37]/40 text-[#E9CE73] text-xs font-semibold"
-                      >
-                        Explore Dashboard →
-                      </button>
-                    </div>
-                  </div>
-                </section>
-
-                <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <div className="obsidian-card tile-hover rounded-2xl p-5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-tabular text-[11px] uppercase tracking-wider text-[#E9CE73]">Tier 1 • 35 pts</span>
-                      <span className="text-[10px] font-tabular px-2 py-0.5 rounded-full bg-[#064E3B]/50 text-emerald-200 border border-[#10B981]/30">Cap &lt;5%</span>
-                    </div>
-                    <h3 className="font-luxury text-lg font-bold text-white">Core Business &amp; Revenue Purity</h3>
-                    <p className="text-xs text-emerald-100/70 leading-relaxed">0% core tolerance for Riba banking, insurance, alcohol, gambling, pork, tobacco, and adult media—plus SEC EDGAR XBRL hidden-interest and AI product-catalog checks.</p>
-                  </div>
-                  <div className="obsidian-card tile-hover rounded-2xl p-5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-tabular text-[11px] uppercase tracking-wider text-[#E9CE73]">Tier 2 • 35 pts</span>
-                      <span className="text-[10px] font-tabular px-2 py-0.5 rounded-full bg-[#064E3B]/50 text-emerald-200 border border-[#10B981]/30">Cap &lt;30%</span>
-                    </div>
-                    <h3 className="font-luxury text-lg font-bold text-white">Balance Sheet Riba &amp; Liquidity</h3>
-                    <p className="text-xs text-emerald-100/70 leading-relaxed">Interest-bearing debt and cash + marketable securities measured against trailing 36-Month Average Market Cap, excluding ASC 842 operating leases as Ijarah.</p>
-                  </div>
-                  <div className="obsidian-card-gold tile-hover rounded-2xl p-5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-tabular text-[11px] uppercase tracking-wider text-[#F3DC8B]">Tier 3 • 30 pts</span>
-                      <span className="text-[10px] font-tabular px-2 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40">Hard Gates</span>
-                    </div>
-                    <h3 className="font-luxury text-lg font-bold text-white">Defense, PAC &amp; Geopolitics</h3>
-                    <p className="text-xs text-emerald-100/75 leading-relaxed">0% tolerance for SIPRI arms makers, kinetic weapons, occupation surveillance, and anti-Islamic PAC/lobbying (4-year OpenFEC &amp; Senate LDA), plus &lt;1% dual-use DoD cap.</p>
-                  </div>
-                </section>
-              </div>
+              <LandingShowcase
+                currentUser={currentUser}
+                startOnboarding={startOnboarding}
+                enterDashboard={enterDashboard}
+                openWhitepaper={() => setWhitepaperOpen(true)}
+                openAuthModal={openAuthModal}
+                onOpenVault={() => { enterDashboard(); setPortfolioOpen(true); }}
+                onSelectTicker={(sym) => {
+                  try { localStorage.setItem('auditmal_onboarded_v1', 'true'); } catch (_) {}
+                  handleSelectTicker(sym);
+                }}
+              />
             ) : activeView === 'home' ? (
               <div className="space-y-6 anim-fade">
                 <section className="obsidian-card-gold tile-hover rounded-3xl p-6 sm:p-8 relative z-30">
