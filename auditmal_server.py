@@ -5759,7 +5759,7 @@ HTML_PAGE = """<!DOCTYPE html>
         setNewsItems([]);
         setNewsLoading(true);
         setNewsFilter('all');
-        if (newsListRef.current) newsListRef.current.scrollTop = 0;
+        if (newsReelRef.current) newsReelRef.current.scrollTop = 0;
         const matchedStock = auditedStocksMap[sym] || (activeStock?.ticker === sym ? activeStock : null);
         const q = new URLSearchParams({
           name: matchedStock?.name || '',
