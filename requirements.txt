@@ -5,3 +5,4 @@ yfinance>=0.2.50
 python-dotenv>=1.0.1
 pydantic>=2.9.0
 argon2-cffi>=23.1.0
+defusedxml>=0.7.1

@@ -11,7 +11,10 @@ import secrets
 import sqlite3
 import time
 import unicodedata
-import xml.etree.ElementTree as ET
+try:
+    import defusedxml.ElementTree as ET
+except ImportError:
+    import xml.etree.ElementTree as ET  # type: ignore[no-redef]
 from collections import defaultdict
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -60,12 +63,29 @@ COOKIE_SECURE_ENV = os.getenv("COOKIE_SECURE", "").strip().lower()
 _AUTH_PEPPER_VALUE = os.getenv("AUTH_PEPPER", "").strip() or secrets.token_hex(32)
 AUTH_PEPPER_BYTES = _AUTH_PEPPER_VALUE.encode("utf-8")
 
+IS_PROD = bool(os.getenv("RENDER")) or os.getenv("ENV", "").strip().lower() == "production"
+TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,12}$")
+_REFRESH_COOLDOWN_SEC = 300.0
+_REFRESH_LAST_TS: Dict[str, float] = {}
+
+
+def _validate_ticker(raw: str) -> str:
+    sym = (raw or "").strip().upper()
+    if not TICKER_RE.match(sym):
+        raise HTTPException(status_code=400, detail="Invalid ticker symbol.")
+    return sym
+
+
 _LOCAL_DEV_PORTS = (8000, 3000)
-_DEFAULT_ORIGINS = [
-    f"http://{host}:{port}"
-    for host in ("localhost", "127.0.0.1")
-    for port in _LOCAL_DEV_PORTS
-]
+_DEFAULT_ORIGINS = (
+    []
+    if IS_PROD
+    else [
+        f"http://{host}:{port}"
+        for host in ("localhost", "127.0.0.1")
+        for port in _LOCAL_DEV_PORTS
+    ]
+)
 _RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 _ENV_ORIGINS = [
     o.strip().rstrip("/")
@@ -1318,7 +1338,12 @@ async def run_tier3_screen(sym: str, company_name: str, total_revenue: Optional[
 # ---------------------------------------------------------------------------
 # FastAPI App & Routes
 # ---------------------------------------------------------------------------
-app = FastAPI(title="AuditMAL — Shariah & Ethical Equity Screener")
+app = FastAPI(
+    title="AuditMAL — Shariah & Ethical Equity Screener",
+    docs_url=None if IS_PROD else "/docs",
+    redoc_url=None if IS_PROD else "/redoc",
+    openapi_url=None if IS_PROD else "/openapi.json",
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -1407,7 +1432,9 @@ def _hash_session_token(raw_token: str) -> str:
 def _get_client_ip(request: Request) -> str:
     forwarded = request.headers.get("x-forwarded-for", "").strip()
     if forwarded:
-        return forwarded.split(",")[0].strip()
+        # Use the rightmost hop appended by the trusted reverse proxy (e.g. Render)
+        # rather than the client-spoofable leftmost entry.
+        return forwarded.split(",")[-1].strip()
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
@@ -1789,21 +1816,6 @@ async def startup_sync():
 
 @app.get("/api/health")
 async def health():
-    tb_status = {"ok": False}
-    try:
-        tb_status = {"ok": True, **(await tb.health_check())}
-    except Exception as exc:
-        tb_status = {"ok": False, "detail": str(exc)}
-
-    ollama_ok = False
-    try:
-        base_ollama = OLLAMA_URL.rsplit("/api/", 1)[0]
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            r = await client.get(f"{base_ollama}/api/tags")
-            ollama_ok = r.status_code == 200
-    except Exception:
-        pass
-
     active_sources = []
     if ALPACA_API_KEY and ALPACA_API_SECRET:
         active_sources.append("Alpaca")
@@ -1817,14 +1829,6 @@ async def health():
         "status": "ok",
         "quarter": _current_quarter_key(),
         "data_sources": active_sources,
-        "alpaca": bool(ALPACA_API_KEY and ALPACA_API_SECRET),
-        "finnhub": bool(FINNHUB_API_KEY),
-        "marketaux": bool(MARKETAUX_API_KEY),
-        "sec_edgar": True,
-        "tickerbot": tb_status,
-        "yfinance": True,
-        "ollama_reachable": ollama_ok,
-        "ai_provider": _resolve_ai_provider(),
     }
 
 
@@ -1862,7 +1866,7 @@ _CHART_MEM_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 
 @app.get("/api/stock/{ticker}/chart")
 async def stock_chart(ticker: str, tf: str = Query("1Y", pattern="^(1D|5D|1M|6M|YTD|1Y|5Y)$")):
-    sym = ticker.strip().upper()
+    sym = _validate_ticker(ticker)
     cache_key = f"{sym}:{tf}"
     ttl = 60.0 if tf in ("1D", "5D") else 300.0
     cached = _CHART_MEM_CACHE.get(cache_key)
@@ -1876,6 +1880,9 @@ async def stock_chart(ticker: str, tf: str = Query("1Y", pattern="^(1D|5D|1M|6M|
             logger.warning("yfinance chart fallback timed out/failed for %s (%s): %s", sym, tf, exc)
             bars = []
     if bars:
+        if len(_CHART_MEM_CACHE) >= 500:
+            oldest_key = min(_CHART_MEM_CACHE, key=lambda k: _CHART_MEM_CACHE[k][0])
+            _CHART_MEM_CACHE.pop(oldest_key, None)
         _CHART_MEM_CACHE[cache_key] = (time.time(), bars)
     return {"ticker": sym, "tf": tf, "bars": bars}
 
@@ -2053,7 +2060,17 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any],
 
 @app.get("/api/stock/{ticker}")
 async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: bool = Query(False)):
-    sym = ticker.strip().upper()
+    sym = _validate_ticker(ticker)
+    if refresh:
+        now = time.time()
+        last_ref = _REFRESH_LAST_TS.get(f"stock:{sym}", 0.0)
+        if (now - last_ref) < _REFRESH_COOLDOWN_SEC:
+            refresh = False
+        else:
+            if len(_REFRESH_LAST_TS) >= 1000:
+                oldest_rk = min(_REFRESH_LAST_TS, key=_REFRESH_LAST_TS.get)
+                _REFRESH_LAST_TS.pop(oldest_rk, None)
+            _REFRESH_LAST_TS[f"stock:{sym}"] = now
 
     # 1. Live Quote & 36M Market Cap (cached 60s in SQLite unless refresh=true)
     prev_quote_cached = get_cached_quote(sym, ttl_sec=3600) if (refresh and skip_chart) else None
@@ -2493,31 +2510,57 @@ def _parse_ai_review_payload(parsed: Dict[str, Any], req: ReviewRequest, provide
 
 
 @app.post("/api/review")
-async def generate_analyst_review(req: ReviewRequest, refresh: bool = Query(False)):
-    cache_key = f"{req.ticker.upper()}_{req.policy_mode}_{req.overall_status}_{_current_quarter_key()}_{CACHE_VERSION}"
+async def generate_analyst_review(
+    req: ReviewRequest,
+    refresh: bool = Query(False),
+    _: None = Depends(verify_csrf),
+):
+    sym = _validate_ticker(req.ticker)
+    policy_mode = "STANDARD" if str(req.policy_mode or "").upper() == "STANDARD" else "STRICT"
+    overall_status = re.sub(r"[^A-Z0-9_]", "", str(req.overall_status or "UNKNOWN").upper())[:40] or "UNKNOWN"
+
+    if refresh:
+        now = time.time()
+        last_ref = _REFRESH_LAST_TS.get(f"review:{sym}:{policy_mode}", 0.0)
+        if (now - last_ref) < _REFRESH_COOLDOWN_SEC:
+            refresh = False
+        else:
+            if len(_REFRESH_LAST_TS) >= 1000:
+                oldest_rk = min(_REFRESH_LAST_TS, key=_REFRESH_LAST_TS.get)
+                _REFRESH_LAST_TS.pop(oldest_rk, None)
+            _REFRESH_LAST_TS[f"review:{sym}:{policy_mode}"] = now
+
+    cache_key = f"{sym}_{policy_mode}_{overall_status}_{_current_quarter_key()}_{CACHE_VERSION}"
     cached = None if refresh else get_cached_review(cache_key)
     if cached:
         return cached
 
+    # Ground prompt context in authoritative server-side audited data rather than
+    # trusting client-supplied descriptions or compliance flags (prevents cache poisoning).
+    try:
+        auth_stock = await audit_stock(sym, refresh=False, skip_chart=True)
+    except Exception:
+        auth_stock = {}
+
     compact_context = {
-        "ticker": req.ticker,
-        "company_name": req.company_name,
-        "sector": req.sector,
-        "industry": req.industry,
-        "description": (req.description or "")[:700],
-        "policy_mode": req.policy_mode,
-        "overall_status": req.overall_status,
+        "ticker": sym,
+        "company_name": str(auth_stock.get("company_name") or sym)[:160],
+        "sector": str(auth_stock.get("sector") or "")[:100],
+        "industry": str(auth_stock.get("industry") or "")[:100],
+        "description": str(auth_stock.get("description") or "")[:700],
+        "policy_mode": policy_mode,
+        "overall_status": overall_status,
         "total_score": req.total_score,
-        "impure_revenue_pct": req.impure_revenue_pct,
-        "debt_ratio_pct": req.debt_ratio_pct,
-        "cash_ratio_pct": req.cash_ratio_pct,
-        "dod_ratio_pct": req.dod_ratio_pct,
-        "sipri_match": req.sipri_match,
-        "kinetic_dod_usd": req.kinetic_dod_usd,
-        "pac_disbursements_4yr_usd": req.pac_disbursements_4yr_usd,
-        "lda_flag": req.lda_flag,
-        "geopolitical_reason": req.geopolitical_reason,
-        "hard_gate_reasons": req.hard_gate_reasons,
+        "impure_revenue_pct": auth_stock.get("tier1_impure_revenue_pct", req.impure_revenue_pct),
+        "debt_ratio_pct": auth_stock.get("tier2_debt_ratio_pct", req.debt_ratio_pct),
+        "cash_ratio_pct": auth_stock.get("tier2_cash_ratio_pct", req.cash_ratio_pct),
+        "dod_ratio_pct": auth_stock.get("tier3_dod_ratio_pct", req.dod_ratio_pct),
+        "sipri_match": bool(auth_stock.get("sipri_match", False)),
+        "kinetic_dod_usd": auth_stock.get("kinetic_dod_usd", 0.0),
+        "pac_disbursements_4yr_usd": auth_stock.get("pac_disbursements_4yr_usd", 0.0),
+        "lda_flag": bool(auth_stock.get("lda_flag", False)),
+        "geopolitical_reason": str(auth_stock.get("geopolitical_reason") or "")[:300] or None,
+        "hard_gate_reasons": [str(r)[:200] for r in (req.hard_gate_reasons or [])[:6]],
     }
 
     prompt = (
@@ -3037,6 +3080,15 @@ HTML_PAGE = """<!DOCTYPE html>
 
     const API_BASE_URL = window.location.origin;
     const PREFERRED_SHARE_REGEX = /(\\.PR|-P|\\^|p[A-Z]$)/;
+
+    function safeHttpUrl(url) {
+      try {
+        const parsed = new URL(String(url || ''), window.location.origin);
+        return (parsed.protocol === 'https:' || parsed.protocol === 'http:') ? parsed.href : '#';
+      } catch (_) {
+        return '#';
+      }
+    }
 
     function getCookieValue(name) {
       const prefix = `${name}=`;
@@ -5584,7 +5636,7 @@ HTML_PAGE = """<!DOCTYPE html>
                         </div>
                         <div className="flex items-center justify-between pt-2.5 border-t border-blue-400/20 text-xs">
                           <span className="text-blue-200/70">Double-click for tier verdicts</span>
-                          <a href={activeStock.filingUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 font-tabular text-sm font-semibold text-[#F3DC8B] hover:text-white hover:underline"><span>SEC EDGAR</span><UiIcon name="external-link" className="w-4 h-4" /></a>
+                          <a href={safeHttpUrl(activeStock.filingUrl)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 font-tabular text-sm font-semibold text-[#F3DC8B] hover:text-white hover:underline"><span>SEC EDGAR</span><UiIcon name="external-link" className="w-4 h-4" /></a>
                         </div>
                       </section>
                   </div>
@@ -5712,7 +5764,7 @@ HTML_PAGE = """<!DOCTYPE html>
                               return <div className="py-6 text-center text-sm text-emerald-100/75">No recent {newsFilter === 'sec' ? 'SEC filings' : 'headlines'} found.</div>;
                             }
                             return filtered.map((item, idx) => (
-                              <a key={idx} href={item.url} target="_blank" rel="noopener noreferrer" className="news-item block p-3 rounded-xl bg-[#090D0B]/90 border border-emerald-900/60 group">
+                              <a key={idx} href={safeHttpUrl(item.url)} target="_blank" rel="noopener noreferrer" className="news-item block p-3 rounded-xl bg-[#090D0B]/90 border border-emerald-900/60 group">
                                 <div className="flex items-center justify-between gap-2 mb-1.5">
                                   <span className={`font-tabular text-[11px] uppercase tracking-wider px-2 py-0.5 rounded font-bold ${item.kind === 'sec' ? 'bg-[#064E3B]/75 text-emerald-200 border border-[#10B981]/40' : 'bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40'}`}>{item.kind === 'sec' ? (item.badge || 'SEC') : item.source}</span>
                                   <span className="font-tabular text-xs text-emerald-100/70 flex items-center gap-1 shrink-0">
@@ -5796,7 +5848,7 @@ HTML_PAGE = """<!DOCTYPE html>
                         {currentReview.tier2Verdict && <div className="p-3 rounded-xl bg-[#0A100D] border border-teal-900/60"><strong className="text-teal-300 mr-2">Tier 2:</strong>{currentReview.tier2Verdict}</div>}
                         {currentReview.tier3Verdict && <div className="p-3 rounded-xl bg-[#0A100D] border border-[#D4AF37]/40"><strong className="text-[#F3DC8B] mr-2">Tier 3:</strong>{currentReview.tier3Verdict}</div>}
                       </div>
-                      <a href={activeStock.filingUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-2 font-tabular text-sm font-semibold text-[#F3DC8B] hover:underline">Open Primary SEC EDGAR XBRL Filings <UiIcon name="external-link" className="w-4 h-4" /></a>
+                      <a href={safeHttpUrl(activeStock.filingUrl)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 font-tabular text-sm font-semibold text-[#F3DC8B] hover:underline">Open Primary SEC EDGAR XBRL Filings <UiIcon name="external-link" className="w-4 h-4" /></a>
                     </div>
                   )}
 
@@ -5840,7 +5892,7 @@ HTML_PAGE = """<!DOCTYPE html>
                     <div className="space-y-3">
                       <div className="space-y-2.5">
                         {newsItems.map((item, idx) => (
-                          <a key={idx} href={item.url} target="_blank" rel="noopener noreferrer" className="news-item block p-3.5 rounded-xl bg-[#090D0B] border border-emerald-900/60 group">
+                          <a key={idx} href={safeHttpUrl(item.url)} target="_blank" rel="noopener noreferrer" className="news-item block p-3.5 rounded-xl bg-[#090D0B] border border-emerald-900/60 group">
                             <div className="flex items-center justify-between gap-2 mb-1">
                               <span className={`font-tabular text-xs uppercase tracking-wider px-2 py-0.5 rounded font-bold ${item.kind === 'sec' ? 'bg-[#064E3B]/75 text-emerald-200 border border-[#10B981]/40' : 'bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/40'}`}>{item.kind === 'sec' ? (item.badge || 'SEC') : item.source}</span>
                               <span className="font-tabular text-xs text-emerald-100/70 flex items-center gap-1">{item.published_label} <UiIcon name="arrow-up-right" className="w-3.5 h-3.5 text-[#F3DC8B]" /></span>
@@ -6434,6 +6486,9 @@ async def get_stock_news(
         "sources": ["U.S. SEC EDGAR (Public Domain)", news_src],
         "legal_notice": f"Filings via U.S. SEC EDGAR (public domain); headlines & outbound links via {news_src}. All articles remain the property of their respective publishers.",
     }
+    if len(_NEWS_CACHE) >= 500:
+        oldest_nk = min(_NEWS_CACHE, key=lambda k: _NEWS_CACHE[k]["ts"])
+        _NEWS_CACHE.pop(oldest_nk, None)
     _NEWS_CACHE[cache_key] = {"ts": now, "payload": payload}
     return payload
 
