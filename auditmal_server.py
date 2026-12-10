@@ -528,7 +528,6 @@ DUAL_USE_PSC_CODES = [
 KINETIC_PSC_GROUPS = [["10"], ["11"], ["12"], ["13"], ["14"]]
 
 GEOPOLITICAL_EXCLUSIONS: Dict[str, Dict[str, str]] = {
-    "TXN": {"category": "DEFENSE_WEAPONS_COMPONENTS", "source": "U.S. Senate PSI / Defense Electronics Screen", "summary": "Supplies military/aerospace defense electronics and subject to U.S. Senate investigations and lawsuits regarding microchips recovered in missiles and attack drones.", "override": "true"},
     "LMT": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI / AFSC Investigate", "summary": "Prime defense & weapons manufacturer supplying munitions used in conflict zones.", "override": "true"},
     "RTX": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI / AFSC Investigate", "summary": "Prime defense contractor producing missiles and munitions.", "override": "true"},
     "NOC": {"category": "KINETIC_WEAPONS_OCCUPATION", "source": "SIPRI / AFSC Investigate", "summary": "Defense & aerospace weapons systems contractor.", "override": "true"},
@@ -557,6 +556,14 @@ GEOPOLITICAL_EXCLUSIONS: Dict[str, Dict[str, str]] = {
     "INTC": {"category": "OCCUPATION_SETTLEMENTS", "source": "AFSC Investigate / Who Profits", "summary": "Major semiconductor fabrication and military-linked R&D operations in contested zones.", "override": "true"},
     "DELL": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate / Who Profits", "summary": "Military server and defense data-center supply contracts.", "override": "true"},
     "IBM": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate / Who Profits", "summary": "Biometric border/population registry and defense IT contracting.", "override": "true"},
+}
+
+# Unified Commercial vs. Military-Specific Silicon Rule (Whitepaper v2.0):
+# General-purpose commercial chips diverted via gray markets or used in general commercial/lab compute
+# are disclosed transparently as advisories rather than hard-gated as kinetic weapons makers.
+COMMERCIAL_SILICON_ADVISORIES: Dict[str, str] = {
+    "TXN": "General-purpose commercial analog chips subject to U.S. Senate PSI gray-market diversion inquiries (no dedicated kinetic weapons override; disclosed transparently).",
+    "AMD": "General-purpose commercial CPUs/GPUs deployed in U.S. DOE/NNSA supercomputing and subject to gray-market diversion reports (under <1.00% DoD cap; disclosed transparently).",
 }
 
 SUBSIDIARY_PARENT_HINTS = {
@@ -621,9 +628,6 @@ def _evaluate_media_content_flag(
 # Whitepaper v1.0 Prohibited Services & Multi-Segment Exposure Registry
 # ---------------------------------------------------------------------------
 PROHIBITED_SERVICES_REGISTRY: Dict[str, List[Dict[str, str]]] = {
-    "TXN": [
-        {"category": "Defense & Military Weapons Components", "severity": "HARD_FAIL", "tier": "Tier 3", "rule": "Rule 3.1a / 3.1c", "detail": "Manufactures military-grade aerospace/defense electronics and is under scrutiny for semiconductor components recovered in missiles and attack drones."}
-    ],
     "COST": [
         {"category": "Alcohol & Intoxicants (Khamr)", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Major retail seller & private-label producer of spirits, wine, and beer (Kirkland Signature Liquor)."},
         {"category": "Tobacco & Nicotine Distribution", "severity": "HARD_FAIL", "tier": "Tier 1", "rule": "Rule 1.2", "detail": "Wholesale & business-center distribution of cigarettes and tobacco products."},
@@ -726,6 +730,12 @@ _PROHIBITED_ACTIVITY_SCANNERS = [
 ]
 
 
+_RETAIL_HOSPITALITY_SAFEGUARD_RE = re.compile(
+    r"\b(grocery|groceries|supermarket|hypermarket|warehouse club|convenience store|department store|general merchandise|restaurant|dining|fast food|hotel|lodging|resort)\b",
+    re.I,
+)
+
+
 def _detect_prohibited_services(
     sym: str,
     company_name: Optional[str],
@@ -742,6 +752,7 @@ def _detect_prohibited_services(
     total_debt: Optional[float],
     cash_and_mkt: Optional[float],
     mkt_cap_36m: Optional[float],
+    total_assets: Optional[float] = None,
 ) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
     seen_cats = set()
@@ -773,6 +784,17 @@ def _detect_prohibited_services(
         if regex.search(haystack):
             add_item(cat, sev, tier, rule, detail)
 
+    # 4b. Unverified Retailer / Hospitality Haram-Segment Safeguard (Rule 1.3b)
+    has_t1_hard_fail = any(i["tier"] == "Tier 1" and i["severity"] == "HARD_FAIL" for i in items)
+    if not has_t1_hard_fail and sym not in PROHIBITED_SERVICES_REGISTRY and _RETAIL_HOSPITALITY_SAFEGUARD_RE.search(haystack):
+        add_item(
+            "Unverified Retail / Hospitality Haram-Segment Exposure",
+            "BORDERLINE",
+            "Tier 1",
+            "Rule 1.3b",
+            "SEC XBRL does not separate alcohol, pork, or tobacco sales for retail/hospitality firms; manual segment verification is required before certifying <5.00% impure revenue.",
+        )
+
     # 5. Tier 1 quantitative impure / interest income
     if total_revenue and total_revenue > 0 and interest_income > 0:
         impure_pct = (interest_income / total_revenue) * 100.0
@@ -781,12 +803,22 @@ def _detect_prohibited_services(
         elif impure_pct > 0.0:
             add_item("Incidental Interest Income (Tathir)", "TATHIR_REQUIRED", "Tier 1", "Rule 1.3 / Tathir", f"Earns {impure_pct:.2f}% of revenue from interest; permissible under 5% cap with dividend purification.")
 
-    # 6. Tier 2 balance-sheet Riba caps
+    # 6. Tier 2 balance-sheet Riba caps (Dual-Denominator: 36M Avg Market Cap <30% + Total Assets <33% Strict)
     if mkt_cap_36m and mkt_cap_36m > 0:
         if total_debt is not None and (total_debt / mkt_cap_36m) * 100.0 >= 30.0:
             add_item("Excessive Interest-Bearing Debt (Riba)", "HARD_FAIL", "Tier 2", "Clause 3/4/2", f"Debt is {(total_debt / mkt_cap_36m) * 100.0:.2f}% of 36M avg market cap (exceeds 30.00% cap).")
         if cash_and_mkt is not None and (cash_and_mkt / mkt_cap_36m) * 100.0 >= 30.0:
             add_item("Excessive Interest-Bearing Cash/Securities", "HARD_FAIL", "Tier 2", "Clause 3/4/3", f"Cash & short-term securities are {(cash_and_mkt / mkt_cap_36m) * 100.0:.2f}% of 36M avg market cap (exceeds 30.00% cap).")
+    if total_assets and total_assets > 0 and total_debt is not None:
+        debt_to_assets_pct = (total_debt / total_assets) * 100.0
+        if debt_to_assets_pct >= 33.0:
+            add_item(
+                "High Balance-Sheet Debt / Total Assets (Strict Gate)",
+                "STRICT_FAIL",
+                "Tier 2",
+                "Clause 3/4/2b (Dual-Denominator)",
+                f"Interest-bearing debt is {debt_to_assets_pct:.2f}% of Total Assets (>=33.00% cap; closes market-cap inflation loophole in Strict Mode).",
+            )
 
     # 7. Tier 3 Defense, PAC/LDA, and Geopolitical flags
     if tier3_data.get("sipri_match") or (tier3_data.get("kinetic_dod_usd") or 0.0) > 0:
@@ -796,6 +828,8 @@ def _detect_prohibited_services(
         add_item("Excessive DoD Military Contracting", "HARD_FAIL", "Tier 3", "Rule 3.1b", f"Dual-use Department of Defense obligations are {dod_ratio:.2f}% of revenue (exceeds 1.00% cap).")
     elif dod_ratio > 0.0:
         add_item("Dual-Use DoD Contracting (Under Cap)", "TATHIR_REQUIRED", "Tier 3", "Rule 3.1b", f"Holds {dod_ratio:.2f}% dual-use DoD revenue (under 1.00% cap; included in Tathir purification).")
+    if sym in COMMERCIAL_SILICON_ADVISORIES:
+        add_item("General-Purpose Commercial Silicon Advisory", "TATHIR_REQUIRED", "Tier 3", "Rule 3.1a / Commercial Silicon", COMMERCIAL_SILICON_ADVISORIES[sym])
     if (tier3_data.get("pac_disbursements_4yr_usd") or 0.0) > 0 or tier3_data.get("lda_flag"):
         matched = tier3_data.get("pac_matched_entity") or tier3_data.get("lda_matched_entity") or "Tracked Excluded Entity"
         add_item("Prohibited PAC / Lobbying Disbursements", "HARD_FAIL", "Tier 3", "Rule 3.2", f"4-year OpenFEC / Senate LDA match: {matched} (0% tolerance).")
@@ -964,11 +998,13 @@ def _yf_fetch_quote_and_36m(sym: str, need_financials: bool = False) -> Dict[str
                 _df_first_val(bs, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"])
                 or _safe_float(info.get("totalCash"))
             )
+            assets_raw = _df_first_val(bs, ["Total Assets"])
             out["financial_currency_converted"] = f"{fin_ccy}->USD@{fx_rate:.4f}"
             out["total_revenue"] = rev_raw * fx_rate if rev_raw is not None else None
             out["interest_income"] = int_raw * fx_rate if int_raw is not None else None
             out["total_debt"] = total_debt_bs * fx_rate if total_debt_bs is not None else None
             out["cash_and_marketable"] = cash_raw * fx_rate if cash_raw is not None else None
+            out["total_assets"] = assets_raw * fx_rate if assets_raw is not None else None
         except Exception as exc:
             logger.warning("yfinance financials fallback failed for %s: %s", sym, exc)
 
@@ -1328,6 +1364,7 @@ class TickerbotClient:
                 "ShortTermInvestments",
                 "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
             ]),
+            "total_assets": latest_usd(["Assets"]),
         }
         self._sec_facts_cache[cik10] = extracted
         return extracted
@@ -2365,7 +2402,8 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
                 save_cached_quote(sym, quote_data)
 
         # Foreign/ADR fallback: if SEC EDGAR XBRL lacked financials and we skipped yfinance, try a 6s-capped fetch
-        if (total_revenue is None or total_debt is None or cash_and_mkt is None) and not yf_called:
+        total_assets = sec_data.get("total_assets") or quote_data.get("total_assets") or tb_row.get("total_assets")
+        if (total_revenue is None or total_debt is None or cash_and_mkt is None or total_assets is None) and not yf_called:
             try:
                 yf_fin = await asyncio.wait_for(asyncio.to_thread(_yf_fetch_quote_and_36m, sym, True), timeout=6.0)
                 if total_revenue is None:
@@ -2374,6 +2412,8 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
                     total_debt = yf_fin.get("total_debt")
                 if cash_and_mkt is None:
                     cash_and_mkt = yf_fin.get("cash_and_marketable")
+                if total_assets is None:
+                    total_assets = yf_fin.get("total_assets")
                 if (est_interest is None or est_interest == 0.0) and yf_fin.get("interest_income") is not None:
                     est_interest = yf_fin.get("interest_income")
             except Exception as exc:
@@ -2411,6 +2451,7 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
             total_debt=total_debt,
             cash_and_mkt=cash_and_mkt,
             mkt_cap_36m=mkt_cap_36m_est,
+            total_assets=total_assets,
         )
 
         audit_data = {
@@ -2429,6 +2470,7 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
             "total_revenue": total_revenue,
             "interest_income": est_interest,
             "total_debt": total_debt,
+            "total_assets": total_assets,
             "operating_leases_excluded": operating_leases_excluded,
             "cash_and_marketable": cash_and_mkt,
             "shares_outstanding": tb_row.get("shares_outstanding") or tb_row.get("weighted_shares_outstanding") or quote_data.get("shares_outstanding") or sec_data.get("shares_outstanding"),
@@ -2948,6 +2990,7 @@ async def ask_auditmal_chat(
         "quarter": auth_stock.get("quarter"),
         "impure_revenue_pct": t1.get("impureRevenueRatioPct", auth_stock.get("tier1_impure_revenue_pct")),
         "debt_ratio_pct": t2.get("debtRatio36mPct", auth_stock.get("tier2_debt_ratio_pct")),
+        "debt_to_assets_pct": round((auth_stock["total_debt"] / auth_stock["total_assets"]) * 100.0, 2) if (auth_stock.get("total_debt") is not None and auth_stock.get("total_assets") and auth_stock["total_assets"] > 0) else None,
         "cash_ratio_pct": t2.get("cashRatio36mPct", auth_stock.get("tier2_cash_ratio_pct")),
         "operating_leases_excluded_usd": t2.get("operatingLeaseLiabilityUsd"),
         "dod_ratio_pct": t3.get("dodRatioPct", auth_stock.get("tier3_dod_ratio_pct")),
@@ -3593,6 +3636,9 @@ HTML_PAGE = """<!DOCTYPE html>
       if (t2.debtRatio36mPct !== null && t2.debtRatio36mPct !== undefined && t2.debtRatio36mPct >= 30.0) {
         hardGateReasons.push(`Tier 2 Clause 3/4/2: Debt / 36M Avg Market Cap (${t2.debtRatio36mPct.toFixed(2)}%) >= 30.00% ceiling.`);
       }
+      if (policyMode === 'STRICT' && t2.debtToAssetsPct !== null && t2.debtToAssetsPct !== undefined && t2.debtToAssetsPct >= 33.0) {
+        hardGateReasons.push(`Tier 2 Clause 3/4/2b (Strict Dual-Denominator): Debt / Total Assets (${t2.debtToAssetsPct.toFixed(2)}%) >= 33.00% ceiling.`);
+      }
       if (t2.cashRatio36mPct !== null && t2.cashRatio36mPct !== undefined && t2.cashRatio36mPct >= 30.0) {
         hardGateReasons.push(`Tier 2 Clause 3/4/3: Cash / 36M Avg Market Cap (${t2.cashRatio36mPct.toFixed(2)}%) >= 30.00% ceiling.`);
       }
@@ -3643,9 +3689,10 @@ HTML_PAGE = """<!DOCTYPE html>
       const mediaFlag = data.media_content_flag || null;
       const prohibitedServices = Array.isArray(data.prohibited_services) ? data.prohibited_services : [];
   const t1RegistryFail = prohibitedServices.find((s) => s.tier === 'Tier 1' && s.severity === 'HARD_FAIL');
+  const t1BorderlineItem = prohibitedServices.find((s) => s.tier === 'Tier 1' && s.severity === 'BORDERLINE');
   const prohibited = sectorCheck.isProhibited || mediaFlag?.type === 'HARD_FAIL' || Boolean(t1RegistryFail);
       const prohibitedReason = sectorCheck.reason || (mediaFlag?.type === 'HARD_FAIL' ? mediaFlag.reason : null) || (t1RegistryFail ? `${t1RegistryFail.tier} ${t1RegistryFail.rule}: ${t1RegistryFail.category} — ${t1RegistryFail.detail}` : null);
-      const mediaBorderlineReason = mediaFlag?.type === 'BORDERLINE' ? mediaFlag.reason : null;
+      const mediaBorderlineReason = (mediaFlag?.type === 'BORDERLINE' ? mediaFlag.reason : null) || (t1BorderlineItem ? `${t1BorderlineItem.tier} ${t1BorderlineItem.rule}: ${t1BorderlineItem.category} — ${t1BorderlineItem.detail}` : null);
       const rev = data.total_revenue > 0 ? data.total_revenue : null;
       const intInc = data.interest_income ?? 0;
       const dodUsd = data.dod_awards_usd ?? 0;
@@ -3654,10 +3701,11 @@ HTML_PAGE = """<!DOCTYPE html>
       const mc36 = data.market_cap_36m || data.market_cap_pit || null;
       const mcPit = data.market_cap_pit || mc36;
       const debtPct36 = mc36 && data.total_debt != null ? Number(((data.total_debt / mc36) * 100).toFixed(2)) : null;
+      const debtToAssetsPct = data.total_assets > 0 && data.total_debt != null ? Number(((data.total_debt / data.total_assets) * 100).toFixed(2)) : null;
       const cashPct36 = mc36 && data.cash_and_marketable != null ? Number(((data.cash_and_marketable / mc36) * 100).toFixed(2)) : null;
       const debtPctPit = mcPit && data.total_debt != null ? Number(((data.total_debt / mcPit) * 100).toFixed(2)) : null;
       const cashPctPit = mcPit && data.cash_and_marketable != null ? Number(((data.cash_and_marketable / mcPit) * 100).toFixed(2)) : null;
-      const pitVolatilityWarning = (debtPct36 !== null && debtPct36 < 30 && debtPctPit !== null && debtPctPit >= 30) || (cashPct36 !== null && cashPct36 < 30 && cashPctPit !== null && cashPctPit >= 30);
+      const pitVolatilityWarning = (debtPct36 !== null && debtPct36 < 30 && debtPctPit !== null && debtPctPit >= 30) || (cashPct36 !== null && cashPct36 < 30 && cashPctPit !== null && cashPctPit >= 30) || (debtToAssetsPct !== null && debtToAssetsPct >= 33.0);
 
       const t1Pass = !prohibited && impurePct !== null && impurePct < 5.0;
       const t1Score = !t1Pass ? 0.0 : Number((15.0 + Math.max(0, 20.0 * (1 - impurePct / 5.0))).toFixed(1));
@@ -3724,10 +3772,10 @@ HTML_PAGE = """<!DOCTYPE html>
         },
         tier2: {
           status: debtPct36 === null || cashPct36 === null ? 'DOUBTFUL' : t2Pass ? 'PASS' : 'FAIL',
-          score: t2Score, debtRatio36mPct: debtPct36, cashRatio36mPct: cashPct36,
+          score: t2Score, debtRatio36mPct: debtPct36, debtToAssetsPct, cashRatio36mPct: cashPct36,
           pitVolatilityWarning,
-          totalDebtUsd: data.total_debt, cashAndMarketableUsd: data.cash_and_marketable,
-          xbrlCitation: debtPct36 !== null ? `Debt ${debtPct36.toFixed(2)}% | Cash ${cashPct36.toFixed(2)}% (36M Avg)` : 'Missing XBRL balance sheet'
+          totalDebtUsd: data.total_debt, totalAssetsUsd: data.total_assets, cashAndMarketableUsd: data.cash_and_marketable,
+          xbrlCitation: debtPct36 !== null ? `Debt ${debtPct36.toFixed(2)}% (36M)${debtToAssetsPct !== null ? ` • ${debtToAssetsPct.toFixed(1)}% Assets` : ''} | Cash ${cashPct36.toFixed(2)}%` : 'Missing XBRL balance sheet'
         },
         tier3: {
           strictStatus: t3PassStrict ? 'PASS' : 'FAIL',
@@ -6976,13 +7024,19 @@ HTML_PAGE = """<!DOCTYPE html>
                             <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeStock.tier2.status === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : activeStock.tier2.status === 'DOUBTFUL' ? 'bg-amber-950/70 text-amber-300' : 'bg-red-950/70 text-red-300'}`}>{activeStock.tier2.status}</span>
                           </div>
                           <ThresholdBar label="Interest-Bearing Debt / 36M Cap" valuePct={activeStock.tier2.debtRatio36mPct} thresholdPct={30.0} maxScalePct={50.0} />
+                          {activeStock.tier2.debtToAssetsPct !== null && activeStock.tier2.debtToAssetsPct !== undefined && (
+                            <ThresholdBar label="Debt / Total Assets (Strict <33%)" valuePct={activeStock.tier2.debtToAssetsPct} thresholdPct={33.0} maxScalePct={60.0} />
+                          )}
                           <ThresholdBar label="Cash &amp; Marketable / 36M Cap" valuePct={activeStock.tier2.cashRatio36mPct} thresholdPct={30.0} maxScalePct={50.0} />
                         </button>
                         {expandedTier === 2 && (
                           <div className="anim-fade px-3.5 pb-3.5 pt-2 border-t border-emerald-950/90 text-[11px] text-emerald-100/75 space-y-1 bg-[#080B09]/60 font-tabular">
                             <div>Debt (excl. ASC 842): <strong className="text-white">{fmtUsd(activeStock.tier2.totalDebtUsd)}</strong> ÷ 36M Cap <strong className="text-white">{fmtUsd(activeStock.marketCap36m)}</strong></div>
+                            {activeStock.tier2.totalAssetsUsd > 0 && (
+                              <div>Debt / Total Assets: <strong className="text-white">{fmtUsd(activeStock.tier2.totalDebtUsd)}</strong> ÷ Assets <strong className="text-white">{fmtUsd(activeStock.tier2.totalAssetsUsd)}</strong> ({activeStock.tier2.debtToAssetsPct?.toFixed(2)}%)</div>
+                            )}
                             <div>Cash &amp; ST Inv: <strong className="text-white">{fmtUsd(activeStock.tier2.cashAndMarketableUsd)}</strong> ÷ 36M Cap <strong className="text-white">{fmtUsd(activeStock.marketCap36m)}</strong></div>
-                            {activeStock.tier2.pitVolatilityWarning && <div className="text-amber-300 font-sans pt-1">⚠ Spot ratio exceeds 30% despite passing 36M average.</div>}
+                            {activeStock.tier2.pitVolatilityWarning && <div className="text-amber-300 font-sans pt-1">⚠ Spot ratio exceeds 30% or Debt/Assets exceeds 33% despite passing 36M average.</div>}
                           </div>
                         )}
                       </div>
@@ -7166,6 +7220,7 @@ HTML_PAGE = """<!DOCTYPE html>
                       <div className="p-4 rounded-xl bg-[#0A1415] border border-teal-800/60 space-y-1.5 font-tabular">
                         <div className="font-sans font-bold text-teal-300">Tier 2 — Balance Sheet Riba &amp; Cash ({activeStock.tier2.status})</div>
                         <div>Debt (excl. ASC 842): {fmtUsd(activeStock.tier2.totalDebtUsd)} ÷ 36M Cap {fmtUsd(activeStock.marketCap36m)} ({activeStock.tier2.debtRatio36mPct?.toFixed(2) ?? 'N/A'}%)</div>
+                        {activeStock.tier2.totalAssetsUsd > 0 && <div>Debt / Total Assets (Strict &lt;33%): {fmtUsd(activeStock.tier2.totalDebtUsd)} ÷ Assets {fmtUsd(activeStock.tier2.totalAssetsUsd)} ({activeStock.tier2.debtToAssetsPct?.toFixed(2) ?? 'N/A'}%)</div>}
                         <div>Cash &amp; Marketable: {fmtUsd(activeStock.tier2.cashAndMarketableUsd)} ÷ 36M Cap {fmtUsd(activeStock.marketCap36m)} ({activeStock.tier2.cashRatio36mPct?.toFixed(2) ?? 'N/A'}%)</div>
                       </div>
                       <div className="p-4 rounded-xl bg-[#15120A] border border-[#D4AF37]/40 space-y-1.5">
