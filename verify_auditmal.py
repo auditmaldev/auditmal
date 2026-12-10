@@ -173,6 +173,79 @@ def main() -> int:
         hdrs = {"X-CSRF-Token": csrf} if csrf else {}
         r_in = client.post("/api/auth/login", json={"email": email, "password": pw}, headers=hdrs)
         check("POST /api/auth/login", r_in.status_code == 200 and r_in.json().get("user", {}).get("username") == new_uname, f"status={r_in.status_code} body={r_in.text[:120]}")
+
+        # 5. Ask AuditMAL / AI context builder & ADR normalization regression tests
+        sample_tsm_flat = {
+            "ticker": "TSM",
+            "company_name": "Taiwan Semiconductor Manufacturing Co Ltd",
+            "sector": "Semiconductors",
+            "industry": "Semiconductors",
+            "price": 337.64,
+            "quarter": "2026Q4",
+            "total_revenue": 88_270_000_000.0,
+            "interest_income": 18_000_000.0,
+            "total_debt": 5_110_000_000.0,
+            "total_assets": 203_500_000_000.0,
+            "cash_and_marketable": 64_600_000_000.0,
+            "market_cap_pit": 1_750_000_000_000.0,
+            "market_cap_36m": 1_340_000_000_000.0,
+            "operating_leases_excluded": 1_200_000_000.0,
+            "dod_awards_usd": 0.0,
+            "dod_ratio_pct": 0.0,
+            "sipri_match": False,
+            "kinetic_dod_usd": 0.0,
+            "pac_disbursements_4yr_usd": 0.0,
+            "lda_flag": False,
+            "geopolitical_flag": None,
+            "description": "Dedicated semiconductor foundry.",
+        }
+        ai_ctx = auditmal_server._build_ai_stock_context(sample_tsm_flat, "TSM", "STRICT")
+        check(
+            "AI context extracts non-null ratios from flat audit_stock dict",
+            ai_ctx["impure_revenue_pct"] == 0.02
+            and ai_ctx["debt_ratio_pct"] is not None
+            and ai_ctx["cash_ratio_pct"] is not None
+            and ai_ctx["dod_ratio_pct"] == 0.0
+            and ai_ctx["total_score"] is not None,
+            f"ctx={ai_ctx}",
+        )
+        check(
+            "AI context sets explicit CLEAR status for clear Ethics/Rule 3.1c screens",
+            ai_ctx["defense_and_sipri_status"].startswith("CLEAR")
+            and ai_ctx["pac_and_lda_status"].startswith("CLEAR")
+            and ai_ctx["rule_3_1c_and_geopolitical_status"].startswith("CLEAR"),
+            f"statuses={(ai_ctx['defense_and_sipri_status'], ai_ctx['pac_and_lda_status'], ai_ctx['rule_3_1c_and_geopolitical_status'])}",
+        )
+
+        # ADR normalization: TWD 52W range ($1415-$2590 vs $337.64 USD) + 5x ordinary-share 36M cap ($6.80T)
+        tsm_quote = auditmal_server._normalize_adr_quote_metrics({
+            "price": 337.64,
+            "avg_price_36m": 262.0,
+            "shares_outstanding": 25_932_000_000.0,  # ordinary shares (5x ADR)
+            "market_cap_pit": 1_750_000_000_000.0,   # ~$1.75T USD
+            "market_cap_36m": None,
+            "fifty_two_week_low": 1415.0,            # TWD leaked by Finnhub
+            "fifty_two_week_high": 2590.0,           # TWD leaked by Finnhub
+            "bars": [
+                {"o": 240.0, "h": 255.0, "l": 235.0, "c": 250.0, "v": 1000},
+                {"o": 330.0, "h": 445.0, "l": 325.0, "c": 337.64, "v": 2000},
+            ],
+        })
+        check(
+            "ADR 52W range rejects TWD values and derives USD range from bars",
+            tsm_quote["fifty_two_week_low"] == 235.0 and tsm_quote["fifty_two_week_high"] == 445.0,
+            f"52W={(tsm_quote.get('fifty_two_week_low'), tsm_quote.get('fifty_two_week_high'))}",
+        )
+        check(
+            "ADR 36M market cap normalizes 5x ordinary-share inflation (~$1.36T, not $6.80T)",
+            1_200_000_000_000.0 <= tsm_quote["market_cap_36m"] <= 1_500_000_000_000.0,
+            f"mc36m={tsm_quote.get('market_cap_36m')}",
+        )
+        check(
+            "Frontend stock-map race guard & deterministic Ethics score present",
+            "selectReqIdRef" in html and "selectAbortRef" in html and "isStockLoaded" in html and "detT3Score" in html,
+            "missing race guard or deterministic Ethics score in HTML",
+        )
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)

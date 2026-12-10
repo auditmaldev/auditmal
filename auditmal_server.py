@@ -581,7 +581,7 @@ def save_cached_quote(ticker: str, payload: Dict[str, Any]) -> None:
         logger.warning("SQLite quote cache write failed: %s", exc)
 
 
-CACHE_VERSION = "v10"
+CACHE_VERSION = "v11"
 
 
 def get_cached_audit(ticker: str, ttl_sec: int = 7776000) -> Optional[Dict[str, Any]]:
@@ -2616,7 +2616,12 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any],
                 if v is not None and (q.get(k) is None or (k == "bars" and not q.get("bars"))):
                     q[k] = v
 
-    # Derive missing day/52W ranges from 1Y daily bars when present
+    return _normalize_adr_quote_metrics(q)
+
+
+def _normalize_adr_quote_metrics(q: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize USD 52W ranges and ADR share-ratio market cap metrics so foreign ADRs
+    (e.g. TSM 5:1 ADR vs TWD ordinary shares) never get TWD 52W ranges or 5x inflated 36M caps."""
     bars = q.get("bars") or []
     if bars:
         last_b = bars[-1]
@@ -2632,6 +2637,19 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any],
             q["day_high"] = _safe_float(last_b.get("h"))
         if q.get("volume") is None:
             q["volume"] = _safe_float(last_b.get("v"))
+
+    px = _safe_float(q.get("price"))
+    w52_lo = _safe_float(q.get("fifty_two_week_low"))
+    w52_hi = _safe_float(q.get("fifty_two_week_high"))
+    # Guard against Finnhub returning home-exchange currency (e.g. TWD for TSM) for 52W range
+    if px and px > 0:
+        bad_lo = w52_lo is not None and (w52_lo <= 0 or w52_lo > px * 1.35)
+        bad_hi = w52_hi is not None and (w52_hi <= 0 or w52_hi < px * 0.65 or w52_hi > px * 5.0)
+        if bad_lo or bad_hi or (w52_lo is not None and w52_hi is not None and w52_lo > w52_hi):
+            q["fifty_two_week_low"] = None
+            q["fifty_two_week_high"] = None
+
+    if bars:
         lows = [_safe_float(b.get("l")) for b in bars if _safe_float(b.get("l")) is not None]
         highs = [_safe_float(b.get("h")) for b in bars if _safe_float(b.get("h")) is not None]
         if q.get("fifty_two_week_low") is None and lows:
@@ -2644,16 +2662,30 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any],
     if q.get("change_1d_pct") is None and q.get("day_change") is not None and q.get("previous_close"):
         q["change_1d_pct"] = (q["day_change"] / q["previous_close"]) * 100.0
 
-    shares = q.get("shares_outstanding")
-    px = q.get("price")
-    if q.get("market_cap_pit") is None and shares and px:
-        q["market_cap_pit"] = shares * px
+    shares = _safe_float(q.get("shares_outstanding"))
+    mc_pit = _safe_float(q.get("market_cap_pit"))
+    avg_36 = _safe_float(q.get("avg_price_36m"))
+
+    # Normalize ADR ordinary shares (e.g. TSM 25.9B ordinary shares vs 5.18B ADR equivalents)
+    eff_shares = shares
+    if mc_pit and mc_pit > 0 and px and px > 0:
+        implied_shares = mc_pit / px
+        if not shares or (shares * px) > mc_pit * 1.5 or (shares * px) < mc_pit * 0.67:
+            eff_shares = implied_shares
+            q["shares_outstanding"] = implied_shares
+    elif mc_pit is None and shares and px and px > 0:
+        mc_pit = shares * px
+        q["market_cap_pit"] = mc_pit
+
     if q.get("market_cap_36m") is None:
-        avg_36 = q.get("avg_price_36m")
-        if shares and avg_36:
-            q["market_cap_36m"] = shares * avg_36
-        elif q.get("market_cap_pit"):
-            q["market_cap_36m"] = q["market_cap_pit"]
+        if eff_shares and avg_36 and avg_36 > 0:
+            q["market_cap_36m"] = eff_shares * avg_36
+        elif mc_pit:
+            q["market_cap_36m"] = mc_pit
+    elif mc_pit and mc_pit > 0 and px and px > 0 and avg_36 and avg_36 > 0:
+        expected_36m = (mc_pit / px) * avg_36
+        if q["market_cap_36m"] > expected_36m * 1.5 or q["market_cap_36m"] < expected_36m * 0.67:
+            q["market_cap_36m"] = expected_36m
 
     return q
 
@@ -2776,13 +2808,7 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
                 est_interest = sec_data.get("interest_income")
             if quote_data.get("shares_outstanding") is None and sec_data.get("shares_outstanding"):
                 quote_data["shares_outstanding"] = sec_data["shares_outstanding"]
-                px = quote_data.get("price")
-                if quote_data.get("market_cap_pit") is None and px:
-                    quote_data["market_cap_pit"] = sec_data["shares_outstanding"] * px
-                if quote_data.get("market_cap_36m") is None:
-                    avg_36 = quote_data.get("avg_price_36m") or px
-                    if avg_36:
-                        quote_data["market_cap_36m"] = sec_data["shares_outstanding"] * avg_36
+                _normalize_adr_quote_metrics(quote_data)
                 save_cached_quote(sym, quote_data)
 
         # Foreign/ADR fallback: if SEC EDGAR XBRL lacked financials and we skipped yfinance, try a 6s-capped fetch
@@ -3114,6 +3140,98 @@ def _parse_ai_review_payload(parsed: Dict[str, Any], req: ReviewRequest, provide
     }
 
 
+def _build_ai_stock_context(auth_stock: Dict[str, Any], sym: str, policy_mode: str = "STRICT") -> Dict[str, Any]:
+    """Build a grounded, non-null context dict for /api/review and /api/ask from the flat
+    audit_stock() payload, including explicit CLEAR statuses so LLMs never mistake
+    'no violation found' (None) for missing data."""
+    stock = auth_stock if isinstance(auth_stock, dict) else {}
+    snap = _evaluate_holding_snapshot(stock, policy_mode=policy_mode) if stock else {}
+    geo_flag = stock.get("geopolitical_flag") if isinstance(stock.get("geopolitical_flag"), dict) else None
+    geo_summary = str((geo_flag or {}).get("summary") or stock.get("geopolitical_reason") or "").strip()[:320]
+    geo_strict_only = bool(geo_flag and str(geo_flag.get("mode") or "ALL").upper() == "STRICT")
+
+    sipri_match = bool(stock.get("sipri_match", False))
+    kinetic_dod = float(stock.get("kinetic_dod_usd") or 0.0)
+    dod_ratio = round(float(stock.get("dod_ratio_pct") or 0.0), 3)
+    dod_awards = float(stock.get("dod_awards_usd") or 0.0)
+    pac_usd = float(stock.get("pac_disbursements_4yr_usd") or 0.0)
+    lda_flag = bool(stock.get("lda_flag", False))
+
+    if sipri_match or kinetic_dod > 0:
+        defense_status = f"FLAGGED — SIPRI Top 100 match={sipri_match}, kinetic DoD=${kinetic_dod:,.0f}"
+    elif dod_ratio >= 1.0:
+        defense_status = f"FLAGGED — Dual-use DoD obligations {dod_ratio:.2f}% (${dod_awards:,.0f}) exceed 1.00% cap"
+    else:
+        defense_status = f"CLEAR — Not on SIPRI Top 100; $0 kinetic DoD; {dod_ratio:.2f}% dual-use DoD (<1.00% cap)"
+
+    if pac_usd > 0 or lda_flag:
+        pac_status = f"FLAGGED — 4-year flagged PAC=${pac_usd:,.0f}, flagged lobbying={lda_flag}"
+    else:
+        pac_status = "CLEAR — $0 flagged 4-year PAC disbursements; no flagged lobbying"
+
+    if geo_summary:
+        if geo_strict_only and policy_mode == "STANDARD":
+            geo_status = f"STRICT-ONLY NOTE (passes Standard Mode) — {geo_summary}"
+        else:
+            geo_status = f"FLAGGED — {geo_summary}"
+    else:
+        geo_status = "CLEAR — No Rule 3.1c sovereign R&D/capex, occupation surveillance, or conflict-zone violation detected"
+
+    total_debt = stock.get("total_debt")
+    total_assets = stock.get("total_assets")
+    debt_to_assets_pct = (
+        round((total_debt / total_assets) * 100.0, 2)
+        if (total_debt is not None and total_assets and total_assets > 0)
+        else None
+    )
+    impure_pct = snap.get("impure_revenue_pct")
+    debt_pct = snap.get("debt_ratio_pct")
+    cash_pct = snap.get("cash_ratio_pct")
+    overall_status = snap.get("status")
+    t1_score = round(15.0 + max(0.0, 20.0 * (1.0 - impure_pct / 5.0)), 1) if (impure_pct is not None and impure_pct < 5.0) else (0.0 if impure_pct is not None else None)
+    t2_score = round(17.5 * (1.0 - debt_pct / 30.0) + 17.5 * (1.0 - cash_pct / 30.0), 1) if (debt_pct is not None and cash_pct is not None and debt_pct < 30.0 and cash_pct < 30.0) else (0.0 if (debt_pct is not None or cash_pct is not None) else None)
+    t3_failed = bool(sipri_match or kinetic_dod > 0 or dod_ratio >= 1.0 or pac_usd > 0 or lda_flag or (geo_summary and (policy_mode == "STRICT" or not geo_strict_only)))
+    t3_score = 0.0 if t3_failed else round(max(0.0, 30.0 - dod_ratio * 15.0 - (8.0 if (geo_summary and geo_strict_only and policy_mode == "STANDARD") else 0.0)), 1)
+    if overall_status == "NON_COMPLIANT":
+        total_score = 0.0
+    elif overall_status in ("COMPLIANT", "COMPLIANT_WITH_PURIFICATION", "COMPLIANT_WITH_VOLATILITY_WARNING") and t1_score is not None and t2_score is not None:
+        total_score = round(min(100.0, t1_score + t2_score + t3_score), 1)
+    else:
+        total_score = None
+
+    return {
+        "ticker": sym,
+        "company_name": str(stock.get("company_name") or stock.get("name") or sym)[:160],
+        "sector": str(stock.get("sector") or "")[:100],
+        "industry": str(stock.get("industry") or "")[:100],
+        "policy_mode": policy_mode,
+        "price": stock.get("price"),
+        "quarter": stock.get("quarter"),
+        "overall_status": overall_status,
+        "total_score": total_score,
+        "business_score_out_of_35": t1_score,
+        "balance_sheet_score_out_of_35": t2_score,
+        "ethics_score_out_of_30": t3_score,
+        "impure_revenue_pct": impure_pct,
+        "debt_ratio_pct": debt_pct,
+        "debt_to_assets_pct": debt_to_assets_pct,
+        "cash_ratio_pct": cash_pct,
+        "operating_leases_excluded_usd": float(stock.get("operating_leases_excluded") or 0.0),
+        "dod_ratio_pct": dod_ratio,
+        "dod_awards_usd": dod_awards,
+        "sipri_match": sipri_match,
+        "kinetic_dod_usd": kinetic_dod,
+        "pac_disbursements_4yr_usd": pac_usd,
+        "lda_flag": lda_flag,
+        "geopolitical_reason": geo_summary or None,
+        "strict_only_flag": geo_strict_only,
+        "defense_and_sipri_status": defense_status,
+        "pac_and_lda_status": pac_status,
+        "rule_3_1c_and_geopolitical_status": geo_status,
+        "description": str(stock.get("description") or "")[:550],
+    }
+
+
 @app.post("/api/review")
 async def generate_analyst_review(
     req: ReviewRequest,
@@ -3147,26 +3265,19 @@ async def generate_analyst_review(
     except Exception:
         auth_stock = {}
 
-    compact_context = {
-        "ticker": sym,
-        "company_name": str(auth_stock.get("company_name") or sym)[:160],
-        "sector": str(auth_stock.get("sector") or "")[:100],
-        "industry": str(auth_stock.get("industry") or "")[:100],
-        "description": str(auth_stock.get("description") or "")[:700],
-        "policy_mode": policy_mode,
-        "overall_status": overall_status,
-        "total_score": req.total_score,
-        "impure_revenue_pct": auth_stock.get("tier1_impure_revenue_pct", req.impure_revenue_pct),
-        "debt_ratio_pct": auth_stock.get("tier2_debt_ratio_pct", req.debt_ratio_pct),
-        "cash_ratio_pct": auth_stock.get("tier2_cash_ratio_pct", req.cash_ratio_pct),
-        "dod_ratio_pct": auth_stock.get("tier3_dod_ratio_pct", req.dod_ratio_pct),
-        "sipri_match": bool(auth_stock.get("sipri_match", False)),
-        "kinetic_dod_usd": auth_stock.get("kinetic_dod_usd", 0.0),
-        "pac_disbursements_4yr_usd": auth_stock.get("pac_disbursements_4yr_usd", 0.0),
-        "lda_flag": bool(auth_stock.get("lda_flag", False)),
-        "geopolitical_reason": str(auth_stock.get("geopolitical_reason") or "")[:300] or None,
-        "hard_gate_reasons": [str(r)[:200] for r in (req.hard_gate_reasons or [])[:6]],
-    }
+    compact_context = _build_ai_stock_context(auth_stock, sym, policy_mode)
+    compact_context["overall_status"] = overall_status
+    if req.total_score is not None:
+        compact_context["total_score"] = req.total_score
+    if compact_context.get("impure_revenue_pct") is None and req.impure_revenue_pct is not None:
+        compact_context["impure_revenue_pct"] = req.impure_revenue_pct
+    if compact_context.get("debt_ratio_pct") is None and req.debt_ratio_pct is not None:
+        compact_context["debt_ratio_pct"] = req.debt_ratio_pct
+    if compact_context.get("cash_ratio_pct") is None and req.cash_ratio_pct is not None:
+        compact_context["cash_ratio_pct"] = req.cash_ratio_pct
+    if compact_context.get("dod_ratio_pct") is None and req.dod_ratio_pct is not None:
+        compact_context["dod_ratio_pct"] = req.dod_ratio_pct
+    compact_context["hard_gate_reasons"] = [str(r)[:200] for r in (req.hard_gate_reasons or [])[:6]]
 
     prompt = (
         "You are AuditMAL, an Islamic & Ethical Equity Screening Analyst enforcing the Shariah & Ethical Equity Screening Methodology Whitepaper (v2.0).\n"
@@ -3374,33 +3485,7 @@ async def ask_auditmal_chat(
     except Exception:
         auth_stock = {}
 
-    t1 = auth_stock.get("tier1") if isinstance(auth_stock.get("tier1"), dict) else {}
-    t2 = auth_stock.get("tier2") if isinstance(auth_stock.get("tier2"), dict) else {}
-    t3 = auth_stock.get("tier3") if isinstance(auth_stock.get("tier3"), dict) else {}
-    geo_obj = t3.get("geopoliticalFlag") if isinstance(t3.get("geopoliticalFlag"), dict) else {}
-
-    compact_ctx = {
-        "ticker": sym,
-        "company_name": str(auth_stock.get("name") or auth_stock.get("company_name") or sym)[:160],
-        "sector": str(auth_stock.get("sector") or "")[:100],
-        "industry": str(auth_stock.get("industry") or "")[:100],
-        "policy_mode": policy_mode,
-        "price": auth_stock.get("price"),
-        "quarter": auth_stock.get("quarter"),
-        "impure_revenue_pct": t1.get("impureRevenueRatioPct", auth_stock.get("tier1_impure_revenue_pct")),
-        "debt_ratio_pct": t2.get("debtRatio36mPct", auth_stock.get("tier2_debt_ratio_pct")),
-        "debt_to_assets_pct": round((auth_stock["total_debt"] / auth_stock["total_assets"]) * 100.0, 2) if (auth_stock.get("total_debt") is not None and auth_stock.get("total_assets") and auth_stock["total_assets"] > 0) else None,
-        "cash_ratio_pct": t2.get("cashRatio36mPct", auth_stock.get("tier2_cash_ratio_pct")),
-        "operating_leases_excluded_usd": t2.get("operatingLeaseLiabilityUsd"),
-        "dod_ratio_pct": t3.get("dodRatioPct", auth_stock.get("tier3_dod_ratio_pct")),
-        "sipri_match": bool(t3.get("sipriMatch", auth_stock.get("sipri_match", False))),
-        "kinetic_dod_usd": t3.get("kineticDodUsd", auth_stock.get("kinetic_dod_usd", 0.0)),
-        "pac_disbursements_4yr_usd": t3.get("pacDisbursements4yrUsd", auth_stock.get("pac_disbursements_4yr_usd", 0.0)),
-        "lda_flag": bool(t3.get("ldaFlag", auth_stock.get("lda_flag", False))),
-        "geopolitical_reason": str(geo_obj.get("summary") or auth_stock.get("geopolitical_reason") or "")[:320] or None,
-        "strict_only_flag": bool(geo_obj.get("strictOnly", False)),
-        "description": str(auth_stock.get("description") or "")[:550],
-    }
+    compact_ctx = _build_ai_stock_context(auth_stock, sym, policy_mode)
 
     history_lines = []
     for turn in (req.history or [])[-6:]:
@@ -3415,10 +3500,11 @@ async def ask_auditmal_chat(
     prompt = (
         "You are Ask AuditMAL, a grounded Shariah & Ethical Equity Screening analyst speaking directly with an investor about ONE audited stock.\n"
         "Rules:\n"
-        "1. Ground every metric, ratio, dollar figure, and compliance status strictly in the authoritative DATA below and AuditMAL Whitepaper v2.0 (Tier 1 <5% impure revenue, Tier 2 <30% debt & cash vs 36M avg market cap excluding ASC 842 operating leases as Ijarah, Tier 3 0% SIPRI/kinetic/PAC/occupation surveillance & <1% dual-use DoD, Strict Mode Rule 3.1c sovereign R&D >=10% or >$100M capex, Tathir = Dividends * Impure Revenue %).\n"
-        "2. Never fabricate numbers or cite unverified filings. If a figure is null or missing, state that plainly.\n"
-        "3. Explain ratios, hard gates, and purification math clearly in concise, everyday English (3–5 sentences or short bullets).\n"
-        "4. Never give buy/sell investment advice or issue a personal religious fatwa.\n\n"
+        "1. Ground every metric, ratio, dollar figure, and compliance status strictly in the authoritative DATA below and AuditMAL Whitepaper v2.0 (Business/Tier 1 <5% impure revenue, Balance Sheet/Tier 2 <30% debt & cash vs 36M avg market cap excluding ASC 842 operating leases as Ijarah plus Strict <33% Debt/Assets, Ethics/Tier 3 0% SIPRI/kinetic/PAC/occupation surveillance & <1% dual-use DoD, Strict Mode Rule 3.1c sovereign R&D >=10% or >$100M capex, Tathir = Dividends * Impure Revenue %).\n"
+        "2. Never confuse a 'CLEAR' screening status with missing data: when defense_and_sipri_status, pac_and_lda_status, or rule_3_1c_and_geopolitical_status starts with 'CLEAR', state clearly that the company passed that screen with no violations found.\n"
+        "3. Never fabricate numbers or cite unverified filings. Only say a figure is unavailable if that specific numeric metric is actually null.\n"
+        "4. Write in clean, natural plain text (3–5 sentences or short dash bullets). Do NOT use markdown **bold** asterisks or raw JSON tokens like 'null' or 'false'.\n"
+        "5. Never give buy/sell investment advice or issue a personal religious fatwa.\n\n"
         f"AUTHORITATIVE DATA:\n{json.dumps(compact_ctx)}\n\n"
         + (f"RECENT CONVERSATION:\n{history_block}\n\n" if history_block else "")
         + f"USER QUESTION: {question}\n\nANSWER:"
@@ -3969,6 +4055,12 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function fetchWithTimeout(url, options = {}, timeoutMs = 35000) {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const extSignal = options.signal;
+      const onExtAbort = () => { if (controller) controller.abort(); };
+      if (extSignal && controller) {
+        if (extSignal.aborted) controller.abort();
+        else extSignal.addEventListener('abort', onExtAbort, { once: true });
+      }
       const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
       const method = String(options.method || 'GET').toUpperCase();
       const headers = new Headers(options.headers || {});
@@ -3987,6 +4079,7 @@ HTML_PAGE = """<!DOCTYPE html>
         });
       } finally {
         if (timer) clearTimeout(timer);
+        if (extSignal && controller) extSignal.removeEventListener('abort', onExtAbort);
       }
     }
 
@@ -4061,8 +4154,8 @@ HTML_PAGE = """<!DOCTYPE html>
       if (t3.dodRatioPct >= 1.0) hardGateReasons.push(`Tier 3 Rule 3.1b: DoD obligations (${t3.dodRatioPct.toFixed(2)}%) >= 1.00% cap.`);
       if (t3.pacDisbursements4yrUsd > 0 || t3.ldaFlag) hardGateReasons.push('Tier 3 Rule 3.2: PAC/lobbying disbursements violate zero-tolerance rule.');
 
-      const aiT3Score = typeof aiReview?.ethicsScore === 'number' ? aiReview.ethicsScore : (policyMode === 'STRICT' ? t3.strictScore : t3.standardScore);
-      const clampedT3 = Math.max(0, Math.min(30, Number(Number(aiT3Score || 0).toFixed(1))));
+      const detT3Score = policyMode === 'STRICT' ? t3.strictScore : t3.standardScore;
+      const clampedT3 = Math.max(0, Math.min(30, Number(Number(detT3Score || 0).toFixed(1))));
       const t1Failed = Boolean(
         t1.prohibitedSectorFlag || !t1.corePermissible || aiReview?.tier1QualitativeFlag
         || t1.preferredShareFlag || PREFERRED_SHARE_REGEX.test(stock.ticker)
@@ -5893,9 +5986,19 @@ HTML_PAGE = """<!DOCTYPE html>
         }
       }, []);
 
+      const selectReqIdRef = useRef(0);
+      const selectAbortRef = useRef(null);
+
       const handleSelectTicker = useCallback(async (sym, forceRefresh = false, skipPush = false) => {
-        const clean = sym.trim().toUpperCase();
+        const clean = String(sym || '').trim().toUpperCase();
         if (!clean) return;
+        const reqId = ++selectReqIdRef.current;
+        if (selectAbortRef.current) {
+          try { selectAbortRef.current.abort(); } catch (_) {}
+        }
+        const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        selectAbortRef.current = abortCtrl;
+
         setIsSearchOpen(false);
         setCmdPaletteOpen(false);
         setPortfolioOpen(false);
@@ -5917,13 +6020,17 @@ HTML_PAGE = """<!DOCTYPE html>
         }
         try {
           const url = `${API_BASE_URL}/api/stock/${encodeURIComponent(clean)}${forceRefresh ? '?refresh=true&skip_chart=true' : ''}`;
-          const resp = await fetchWithTimeout(url);
+          const resp = await fetchWithTimeout(url, abortCtrl ? { signal: abortCtrl.signal } : {});
+          if (reqId !== selectReqIdRef.current) return;
           if (!resp.ok) {
             const err = await resp.json().catch(() => ({}));
-            setApiError(err.detail || `HTTP ${resp.status} for ${clean}`);
+            if (reqId === selectReqIdRef.current) {
+              setApiError(err.detail || `HTTP ${resp.status} for ${clean}`);
+            }
             return;
           }
           const data = await resp.json();
+          if (reqId !== selectReqIdRef.current) return;
           const rec = buildStockRecordFromBackend(data);
           rec._forceReviewRefresh = forceRefresh;
           setAuditedStocksMap((prev) => ({
@@ -5936,10 +6043,13 @@ HTML_PAGE = """<!DOCTYPE html>
             setChartBars(rec.historicalBars || []);
           }
         } catch (err) {
+          if (reqId !== selectReqIdRef.current || err?.name === 'AbortError') return;
           setApiError(err?.message || 'Backend error');
         } finally {
-          setIsLoading(false);
-          setIsReauditing(false);
+          if (reqId === selectReqIdRef.current) {
+            setIsLoading(false);
+            setIsReauditing(false);
+          }
         }
       }, [policyMode, syncUrl]);
 
@@ -6285,12 +6395,18 @@ HTML_PAGE = """<!DOCTYPE html>
         setWatchlist((prev) => prev.filter((w) => w.ticker !== clean));
       }, []);
 
-      const activeStock = auditedStocksMap[selectedTicker] || buildStockRecordFromBackend({ ticker: selectedTicker, company_name: selectedTicker });
+      const loadedStock = auditedStocksMap[selectedTicker] || null;
+      const isStockLoaded = Boolean(loadedStock);
+      const activeStock = useMemo(
+        () => loadedStock || buildStockRecordFromBackend({ ticker: selectedTicker, company_name: selectedTicker }),
+        [loadedStock, selectedTicker]
+      );
       const baseEval = useMemo(() => evaluateDeterministicAudit(activeStock, policyMode, null), [activeStock, policyMode]);
       const cacheKey = `${activeStock.ticker}_${policyMode}_${baseEval.overallStatus}`;
 
       useEffect(() => {
-        if (!auditedStocksMap[selectedTicker] || analystReviewsCache[cacheKey]) return;
+        if (!isStockLoaded || analystReviewsCache[cacheKey]) return;
+        let cancelled = false;
         const refreshQs = activeStock._forceReviewRefresh ? '?refresh=true' : '';
         fetchWithTimeout(`${API_BASE_URL}/api/review${refreshQs}`, {
           method: 'POST',
@@ -6319,9 +6435,10 @@ HTML_PAGE = """<!DOCTYPE html>
           })
         }, 25000)
           .then((r) => r.ok ? r.json() : null)
-          .then((rev) => { if (rev) setAnalystReviewsCache((prev) => ({ ...prev, [cacheKey]: rev })); })
+          .then((rev) => { if (!cancelled && rev) setAnalystReviewsCache((prev) => ({ ...prev, [cacheKey]: rev })); })
           .catch(() => {});
-      }, [selectedTicker, auditedStocksMap, cacheKey, baseEval, activeStock, policyMode]);
+        return () => { cancelled = true; };
+      }, [isStockLoaded, selectedTicker, cacheKey, policyMode]);
 
       const currentReview = analystReviewsCache[cacheKey] || {
         summaryText: isLoading ? 'Running Three-Tier whitepaper audit...' : 'Generating grounded compliance summary...',
@@ -7286,7 +7403,7 @@ HTML_PAGE = """<!DOCTYPE html>
                   <div className="lg:col-span-4 xl:col-span-3 flex flex-col gap-5">
                     <div className="verdict-rim tile-hover">
                       <div className="verdict-inner relative p-6 space-y-5">
-                        {isLoading && (
+                        {(isLoading || (!isStockLoaded && !apiError)) && (
                           <div className="absolute inset-0 z-20 rounded-[15px] bg-[#080B09]/82 backdrop-blur-[3px] flex flex-col items-center justify-center gap-3 p-6 text-center anim-fade">
                             <div className="audit-spinner" />
                             <div className="font-luxury text-lg font-bold text-[#F3DC8B]">Auditing {selectedTicker}...</div>
