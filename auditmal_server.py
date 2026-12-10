@@ -132,7 +132,7 @@ SEC_USER_AGENT = os.getenv("SEC_USER_AGENT", "AuditMAL/1.0 (compliance-audit@aud
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auditmal_cache.db")
 USER_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auditmal_users.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-WHITEPAPER_PDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "AuditMAL_Whitepaper_v1.0.pdf")
+WHITEPAPER_PDF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "AuditMAL_Whitepaper_v2.0.pdf")
 
 
 def _use_postgres() -> bool:
@@ -2719,7 +2719,7 @@ async def generate_analyst_review(
     }
 
     prompt = (
-        "You are AuditMAL, an Islamic & Ethical Equity Screening Analyst enforcing the Shariah & Ethical Equity Screening Methodology Whitepaper (v1.0).\n"
+        "You are AuditMAL, an Islamic & Ethical Equity Screening Analyst enforcing the Shariah & Ethical Equity Screening Methodology Whitepaper (v2.0).\n"
         "Evaluate the company in DATA strictly against the whitepaper, inspecting BOTH the business description AND the company's known flagship products, franchises, and content catalog:\n"
         "- Tier 1 Hard Fail (0% core tolerance -> tier1QualitativeFlag): Set tier1QualitativeFlag to a concise factual reason if the company or its flagship products/franchises involve explicit adult media, pornography, strip clubs, prostitution, graphic sexual themes (e.g. Grand Theft Auto / Rockstar), conventional banking/lending, commercial insurance, alcohol, REAL-MONEY gambling/casinos/sportsbooks, tobacco/vaping/cannabis, pork, or kinetic weapons; otherwise null. Do NOT set tier1QualitativeFlag for simulated gambling, loot boxes, or in-game casino minigames.\n"
         "- Tier 1 Borderline Content (tier1BorderlineFlag): Set tier1BorderlineFlag to a concise factual reason if the company's products feature portrayals of gambling, simulated casinos, casino minigames, loot boxes, gacha mechanics, or virtual wagering WITHOUT real-money payouts or explicit adult media; otherwise null.\n"
@@ -4296,6 +4296,42 @@ HTML_PAGE = """<!DOCTYPE html>
       );
     }
 
+    function SecurityInfoIcon({ align = 'right' }) {
+      const [open, setOpen] = useState(false);
+      const wrapRef = useRef(null);
+      useEffect(() => {
+        if (!open) return;
+        const onDown = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
+        document.addEventListener('mousedown', onDown);
+        return () => document.removeEventListener('mousedown', onDown);
+      }, [open]);
+      const posCls = align === 'center' ? 'left-1/2 -translate-x-1/2' : align === 'left' ? 'left-0' : 'right-0';
+      return (
+        <span ref={wrapRef} className="relative inline-flex items-center shrink-0">
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); }}
+            onMouseEnter={() => setOpen(true)}
+            onMouseLeave={() => setOpen(false)}
+            aria-label="Account security and privacy details"
+            className="w-7 h-7 rounded-full border border-[#D4AF37]/50 bg-[#0F1612] hover:bg-[#064E3B]/60 text-[#E9CE73] hover:text-white inline-flex items-center justify-center text-xs font-serif font-bold italic transition-colors"
+          >
+            i
+          </button>
+          {open && (
+            <div
+              role="tooltip"
+              onClick={(e) => e.stopPropagation()}
+              className={`anim-fade absolute bottom-full mb-2.5 ${posCls} w-64 p-3 rounded-xl bg-[#0B110E] border border-[#D4AF37]/50 shadow-2xl text-left text-[11px] text-emerald-100/85 leading-relaxed z-50 pointer-events-none`}
+            >
+              <div className="font-tabular text-[10px] uppercase tracking-wider text-[#E9CE73] mb-1">Vault Security &amp; Privacy</div>
+              Protected with Argon2id + pepper, HttpOnly cookies, CSRF tokens, 5-attempt lockout, and strict per-user vault isolation. Zero ad networks.
+            </div>
+          )}
+        </span>
+      );
+    }
+
     function LandingShowcase({ currentUser, startOnboarding, enterDashboard, openWhitepaper, openAuthModal, onOpenVault, onSelectTicker }) {
       const rootRef = useRef(null);
       const scrollStageRef = useRef(null);
@@ -4405,14 +4441,14 @@ HTML_PAGE = """<!DOCTYPE html>
                 <button
                   type="button"
                   onClick={startOnboarding}
-                  className="px-7 py-4 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] font-bold text-sm tracking-wide shadow-[0_12px_36px_rgba(212,175,55,0.3)] transition-all"
+                  className="px-8 py-4 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] font-bold text-base tracking-wide shadow-[0_12px_36px_rgba(212,175,55,0.3)] transition-all"
                 >
                   Start 30-Second Setup →
                 </button>
                 <button
                   type="button"
                   onClick={enterDashboard}
-                  className="px-7 py-4 rounded-full bg-transparent hover:bg-[#064E3B]/45 border border-emerald-400/35 hover:border-[#D4AF37]/60 text-emerald-50 font-semibold text-sm transition-all"
+                  className="px-8 py-4 rounded-full bg-transparent hover:bg-[#064E3B]/45 border border-emerald-400/35 hover:border-[#D4AF37]/60 text-emerald-50 font-semibold text-base transition-all"
                 >
                   Open Screener Dashboard
                 </button>
@@ -4620,8 +4656,8 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div className="text-xs font-sans text-emerald-100/60 mt-1">Auto Dividend Purification</div>
               </div>
               <div>
-                <div className="text-3xl sm:text-4xl font-bold text-emerald-200">Argon2id</div>
-                <div className="text-xs font-sans text-emerald-100/60 mt-1">Private Portfolio Vault</div>
+                <div className="text-3xl sm:text-4xl font-bold text-emerald-200">Private</div>
+                <div className="text-xs font-sans text-emerald-100/60 mt-1">Isolated Portfolio Vault</div>
               </div>
             </div>
 
@@ -4630,29 +4666,32 @@ HTML_PAGE = """<!DOCTYPE html>
                 Ready to audit your portfolio?
               </h2>
               <p className="text-sm sm:text-base text-emerald-100/70 leading-relaxed">
-                No $49/month paywall and zero ad networks. Start screening free right now, or open a private vault to track holdings and combined Tathir purification.
+                Start screening free right now, or open a private vault to track holdings and combined Tathir purification.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
                 <button
                   type="button"
                   onClick={enterDashboard}
-                  className="px-7 py-4 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] font-bold text-sm shadow-lg transition-all"
+                  className="px-8 py-4 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-[#080B09] font-bold text-base shadow-lg transition-all"
                 >
                   Enter Screener Dashboard →
                 </button>
-                <button
-                  type="button"
-                  onClick={() => currentUser ? onOpenVault() : openAuthModal('signup')}
-                  className="px-7 py-4 rounded-full border border-emerald-400/35 hover:border-[#D4AF37]/60 text-emerald-50 hover:bg-[#064E3B]/40 font-semibold text-sm transition-all"
-                >
-                  {currentUser ? 'Open My Portfolio Vault' : 'Create Free Vault Account'}
-                </button>
+                <div className="inline-flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => currentUser ? onOpenVault() : openAuthModal('signup')}
+                    className="px-8 py-4 rounded-full border border-emerald-400/35 hover:border-[#D4AF37]/60 text-emerald-50 hover:bg-[#064E3B]/40 font-semibold text-base transition-all"
+                  >
+                    {currentUser ? 'Open My Portfolio Vault' : 'Create Free Vault Account'}
+                  </button>
+                  {!currentUser && <SecurityInfoIcon align="center" />}
+                </div>
                 <button
                   type="button"
                   onClick={openWhitepaper}
-                  className="px-5 py-4 text-sm font-semibold text-[#E9CE73] hover:text-white transition-colors"
+                  className="px-5 py-4 text-base font-semibold text-[#E9CE73] hover:text-white transition-colors"
                 >
-                  Read Whitepaper ↗
+                  Read Whitepaper v2.0 ↗
                 </button>
               </div>
             </div>
@@ -5481,7 +5520,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="font-luxury text-2xl font-bold tracking-wide gold-text-grad leading-none">AuditMAL</span>
-                    <span className="hidden sm:inline-block text-[9px] font-tabular uppercase tracking-[0.18em] px-2 py-0.5 rounded-full bg-[#D4AF37]/12 text-[#E9CE73] border border-[#D4AF37]/35">WP v1.0</span>
+                    <span className="hidden sm:inline-block text-[9px] font-tabular uppercase tracking-[0.18em] px-2 py-0.5 rounded-full bg-[#D4AF37]/12 text-[#E9CE73] border border-[#D4AF37]/35">WP v2.0</span>
                   </div>
                   <div className="flex items-center gap-1.5 text-[10px] text-emerald-200/60 mt-0.5">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] inline-block" />
@@ -5584,18 +5623,18 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
                 <button
                   onClick={() => { refreshPortfolio(); setPortfolioOpen(true); }}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#064E3B]/55 hover:bg-[#064E3B]/85 border border-[#10B981]/35 hover:border-[#D4AF37]/55 text-xs font-semibold text-emerald-100 transition-all"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#064E3B]/55 hover:bg-[#064E3B]/85 border border-[#10B981]/35 hover:border-[#D4AF37]/55 text-sm font-semibold text-emerald-100 transition-all"
                 >
                   <svg className="w-4 h-4 text-[#D4AF37]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" /></svg>
                   <span className="hidden sm:inline">Portfolio</span>
-                  <span className="font-tabular text-[10px] px-1.5 py-0.5 rounded-full bg-[#080B09]/80 text-[#E9CE73] border border-[#D4AF37]/35">{currentUser ? (portfolioData.summary?.count || 0) : '🔒'}</span>
+                  <span className="font-tabular text-[11px] px-1.5 py-0.5 rounded-full bg-[#080B09]/80 text-[#E9CE73] border border-[#D4AF37]/35">{currentUser ? (portfolioData.summary?.count || 0) : '🔒'}</span>
                 </button>
                 <div ref={accountRef} className="relative">
                   {currentUser ? (
                     <>
                       <button
                         onClick={() => setAccountMenuOpen((o) => !o)}
-                        className="px-3 py-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-xs font-semibold text-[#F3DC8B] transition-colors flex items-center gap-2 max-w-[180px]"
+                        className="px-4 py-2.5 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-sm font-semibold text-[#F3DC8B] transition-colors flex items-center gap-2 max-w-[190px]"
                         title={currentUser.email}
                       >
                         <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
@@ -5625,26 +5664,26 @@ HTML_PAGE = """<!DOCTYPE html>
                     <button
                       onClick={() => openAuthModal('login')}
                       disabled={authLoading}
-                      className="px-3.5 py-2 rounded-xl bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/45 text-xs font-semibold text-[#F3DC8B] transition-colors whitespace-nowrap disabled:opacity-60"
+                      className="px-4 py-2.5 rounded-xl bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/45 text-sm font-semibold text-[#F3DC8B] transition-colors whitespace-nowrap disabled:opacity-60"
                     >
                       Sign In
                     </button>
                   )}
                 </div>
                 <div ref={menuRef} className="relative">
-                  <button onClick={() => setMenuOpen((o) => !o)} className="p-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-emerald-900/70 hover:border-[#D4AF37]/50 text-emerald-100/80 hover:text-[#D4AF37] transition-colors" title="Whitepaper &amp; Legal" aria-label="Open menu">
+                  <button onClick={() => setMenuOpen((o) => !o)} className="p-2.5 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-emerald-900/70 hover:border-[#D4AF37]/50 text-emerald-100/80 hover:text-[#D4AF37] transition-colors" title="Whitepaper &amp; Legal" aria-label="Open menu">
                     <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.9"><path strokeLinecap="round" strokeLinejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" /></svg>
                   </button>
                   {menuOpen && (
                     <div className="anim-fade absolute right-0 mt-2 w-64 bg-[#0F1612] text-[#E7EFEA] rounded-xl shadow-2xl border border-[#D4AF37]/35 py-1.5 z-50 text-xs">
                       <div className="md:hidden px-3 py-2 border-b border-emerald-900/50 flex gap-1.5">
-                        <button onClick={() => setPolicyMode('STRICT')} className={`flex-1 py-1 rounded-lg font-semibold ${policyMode === 'STRICT' ? 'bg-[#D4AF37] text-[#080B09]' : 'bg-[#080B09] text-emerald-100/70'}`}>Strict</button>
-                        <button onClick={() => setPolicyMode('STANDARD')} className={`flex-1 py-1 rounded-lg font-semibold ${policyMode === 'STANDARD' ? 'bg-[#D4AF37] text-[#080B09]' : 'bg-[#080B09] text-emerald-100/70'}`}>Standard</button>
+                        <button onClick={() => setPolicyMode('STRICT')} className={`flex-1 py-1.5 rounded-lg font-semibold ${policyMode === 'STRICT' ? 'bg-[#D4AF37] text-[#080B09]' : 'bg-[#080B09] text-emerald-100/70'}`}>Strict</button>
+                        <button onClick={() => setPolicyMode('STANDARD')} className={`flex-1 py-1.5 rounded-lg font-semibold ${policyMode === 'STANDARD' ? 'bg-[#D4AF37] text-[#080B09]' : 'bg-[#080B09] text-emerald-100/70'}`}>Standard</button>
                       </div>
                       <button onClick={() => { setMenuOpen(false); setActiveView('landing'); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100 flex items-center gap-2.5"><span>✦</span> Welcome &amp; Overview Page</button>
                       <button onClick={() => { setMenuOpen(false); enterDashboard(); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100 flex items-center gap-2.5"><span>⊞</span> Screener Dashboard</button>
                       <button onClick={startOnboarding} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-200 flex items-center gap-2.5 border-b border-emerald-900/50 pb-2.5 mb-1"><span>🧭</span> 30-Second Setup Guide</button>
-                      <button onClick={() => { setMenuOpen(false); setWhitepaperOpen(true); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 font-medium text-[#E9CE73] flex items-center gap-2.5"><span>◆</span> Full Screening Whitepaper (v1.0)</button>
+                      <button onClick={() => { setMenuOpen(false); setWhitepaperOpen(true); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 font-medium text-[#E9CE73] flex items-center gap-2.5"><span>◆</span> Full Screening Whitepaper (v2.0)</button>
                       <button onClick={() => { setMenuOpen(false); reopenDisclaimer(); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100/80 flex items-center gap-2.5"><span>⚖</span> Legal &amp; Shariah Disclaimer</button>
                     </div>
                   )}
@@ -5696,35 +5735,35 @@ HTML_PAGE = """<!DOCTYPE html>
               <div className="anim-fade bg-[#0F1612] rounded-2xl max-w-2xl w-full max-h-[85vh] overflow-y-auto p-6 border border-[#D4AF37]/50 shadow-2xl space-y-4 text-xs text-emerald-100/80 leading-relaxed" onClick={(e) => e.stopPropagation()}>
                 <div className="flex justify-between items-center pb-3 border-b border-emerald-900/60">
                   <div>
-                    <h2 className="font-luxury text-2xl font-bold gold-text-grad">Shariah &amp; Ethical Screening Methodology (v1.0)</h2>
-                    <p className="text-[11px] text-emerald-200/60">AAOIFI Standard No. 21/59 + Three-Tier Institutional Audit</p>
+                    <h2 className="font-luxury text-2xl font-bold gold-text-grad">Shariah &amp; Ethical Screening Methodology (v2.0)</h2>
+                    <p className="text-[11px] text-emerald-200/60">AAOIFI Standard No. 21/59 + Strict/Standard Three-Tier Audit</p>
                   </div>
-                  <button onClick={() => setWhitepaperOpen(false)} className="px-2.5 py-1 rounded-lg bg-[#080B09] hover:bg-emerald-950 border border-emerald-900/70 font-bold text-[#D4AF37]">✕</button>
+                  <button onClick={() => setWhitepaperOpen(false)} className="px-3 py-1.5 rounded-lg bg-[#080B09] hover:bg-emerald-950 border border-emerald-900/70 font-bold text-[#D4AF37]">✕</button>
                 </div>
                 <div className="p-4 rounded-xl bg-gradient-to-r from-[#064E3B]/35 via-[#0A100D] to-[#D4AF37]/10 border border-[#D4AF37]/40 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="p-2.5 rounded-xl bg-[#D4AF37]/15 border border-[#D4AF37]/40 shrink-0"><UiIcon name="file-text" className="w-5 h-5 text-[#F3DC8B]" /></div>
                     <div className="min-w-0">
-                      <div className="font-semibold text-sm text-white truncate">Official Methodology Whitepaper (PDF)</div>
-                      <div className="text-[11px] text-emerald-100/65">Complete Fiqh justification, XBRL taxonomy, Istifta briefs &amp; JSON rulebook</div>
+                      <div className="font-semibold text-sm text-white truncate">Official Methodology Whitepaper v2.0 (PDF)</div>
+                      <div className="text-[11px] text-emerald-100/65">Readable formulas, Strict vs. Standard Mode, worked examples &amp; 6 Istifta briefs</div>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <a
                       href="/api/whitepaper/pdf"
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#080B09] hover:bg-[#131D17] border border-emerald-900/80 hover:border-[#D4AF37]/60 text-xs font-semibold text-emerald-100 transition-colors"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#080B09] hover:bg-[#131D17] border border-emerald-900/80 hover:border-[#D4AF37]/60 text-sm font-semibold text-emerald-100 transition-colors"
                     >
-                      <UiIcon name="external-link" className="w-3.5 h-3.5 text-[#D4AF37]" />
+                      <UiIcon name="external-link" className="w-4 h-4 text-[#D4AF37]" />
                       <span>View PDF</span>
                     </a>
                     <a
                       href="/api/whitepaper/pdf?download=1"
-                      download="AuditMAL_Whitepaper_v1.0.pdf"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-xs font-bold text-[#080B09] shadow-sm transition-all"
+                      download="AuditMAL_Whitepaper_v2.0.pdf"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#D4AF37] to-[#B89228] hover:brightness-110 text-sm font-bold text-[#080B09] shadow-sm transition-all"
                     >
-                      <UiIcon name="download" className="w-3.5 h-3.5" />
+                      <UiIcon name="download" className="w-4 h-4" />
                       <span>Download PDF</span>
                     </a>
                   </div>
@@ -5767,11 +5806,14 @@ HTML_PAGE = """<!DOCTYPE html>
                     <div className="w-12 h-12 mx-auto rounded-2xl bg-[#064E3B]/60 border border-[#D4AF37]/45 flex items-center justify-center text-[#F3DC8B] text-xl">🔒</div>
                     <div className="space-y-2 max-w-md mx-auto">
                       <h3 className="font-luxury text-2xl font-bold text-[#F7F2E2]">Sign In to Access Your Private Portfolio Vault</h3>
-                      <p className="text-xs text-emerald-100/75 leading-relaxed">Your holdings, cost basis, and combined Tathir purification totals are strictly isolated per account and protected with Argon2id + HttpOnly sessions.</p>
+                      <p className="text-sm text-emerald-100/75 leading-relaxed">Save your holdings, live P&amp;L, and combined Tathir purification totals.</p>
                     </div>
                     <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
-                      <button onClick={() => openAuthModal('login')} className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white text-xs font-semibold shadow-lg">Sign In</button>
-                      <button onClick={() => openAuthModal('signup')} className="px-5 py-2.5 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-[#F3DC8B] text-xs font-semibold">Create Account</button>
+                      <button onClick={() => openAuthModal('login')} className="px-6 py-3 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white text-sm font-semibold shadow-lg">Sign In</button>
+                      <div className="inline-flex items-center gap-2">
+                        <button onClick={() => openAuthModal('signup')} className="px-6 py-3 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-[#F3DC8B] text-sm font-semibold">Create Account</button>
+                        <SecurityInfoIcon align="center" />
+                      </div>
                     </div>
                   </div>
                 ) : (
@@ -5837,33 +5879,33 @@ HTML_PAGE = """<!DOCTYPE html>
                     </h2>
                     <p className="text-xs text-emerald-200/65 mt-1">
                       {authMode === 'signup'
-                        ? 'Private per-user portfolio isolation protected with Argon2id & HttpOnly sessions.'
-                        : 'Access your private Portfolio Vault and combined Tathir calculations.'}
+                        ? 'Track holdings, compliant weight, and combined Tathir.'
+                        : 'Access your private Portfolio Vault and combined Tathir.'}
                     </p>
                   </div>
                   <button
                     type="button"
                     disabled={authBusy}
                     onClick={() => setAuthModalOpen(false)}
-                    className="px-2.5 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold text-xs disabled:opacity-50"
+                    className="px-3 py-1.5 rounded-lg bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold text-xs disabled:opacity-50"
                   >
                     ✕
                   </button>
                 </div>
 
                 <div className="px-6 pt-4">
-                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#080B09] border border-emerald-900/60 text-xs font-semibold">
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#080B09] border border-emerald-900/60 text-sm font-semibold">
                     <button
                       type="button"
                       onClick={() => { setAuthMode('login'); setAuthError(null); }}
-                      className={`py-2 rounded-lg transition-colors ${authMode === 'login' ? 'bg-[#064E3B] text-[#F3DC8B] border border-[#D4AF37]/35' : 'text-emerald-100/60 hover:text-white'}`}
+                      className={`py-2.5 rounded-lg transition-colors ${authMode === 'login' ? 'bg-[#064E3B] text-[#F3DC8B] border border-[#D4AF37]/35' : 'text-emerald-100/60 hover:text-white'}`}
                     >
                       Sign In
                     </button>
                     <button
                       type="button"
                       onClick={() => { setAuthMode('signup'); setAuthError(null); }}
-                      className={`py-2 rounded-lg transition-colors ${authMode === 'signup' ? 'bg-[#064E3B] text-[#F3DC8B] border border-[#D4AF37]/35' : 'text-emerald-100/60 hover:text-white'}`}
+                      className={`py-2.5 rounded-lg transition-colors ${authMode === 'signup' ? 'bg-[#064E3B] text-[#F3DC8B] border border-[#D4AF37]/35' : 'text-emerald-100/60 hover:text-white'}`}
                     >
                       Create Account
                     </button>
@@ -5920,19 +5962,18 @@ HTML_PAGE = """<!DOCTYPE html>
                     </div>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={authBusy}
-                    className="w-full py-3 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white font-semibold tracking-wide transition-all disabled:opacity-60 shadow-lg"
-                  >
-                    {authBusy
-                      ? (authMode === 'signup' ? 'Creating Account...' : 'Signing In...')
-                      : (authMode === 'signup' ? 'Create Account & Enter Vault' : 'Sign In')}
-                  </button>
-
-                  <p className="text-[11px] text-emerald-100/45 text-center leading-relaxed">
-                    Sessions use HttpOnly cookies with CSRF protection and automatic 15-minute lockout after 5 failed attempts.
-                  </p>
+                  <div className="flex items-center gap-2.5 pt-1">
+                    <button
+                      type="submit"
+                      disabled={authBusy}
+                      className="flex-1 py-3.5 px-5 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white text-sm font-semibold tracking-wide transition-all disabled:opacity-60 shadow-lg"
+                    >
+                      {authBusy
+                        ? (authMode === 'signup' ? 'Creating Account...' : 'Signing In...')
+                        : (authMode === 'signup' ? 'Create Account & Enter Vault' : 'Sign In')}
+                    </button>
+                    <SecurityInfoIcon align="right" />
+                  </div>
                 </form>
               </div>
             </div>
@@ -6073,29 +6114,29 @@ HTML_PAGE = """<!DOCTYPE html>
                       <div className="obsidian-card-gold rounded-2xl p-5 space-y-3">
                         <div className="flex items-center gap-3">
                           <div className="w-10 h-10 rounded-xl bg-[#064E3B]/70 border border-[#D4AF37]/45 flex items-center justify-center text-lg">🔒</div>
-                          <div>
-                            <h3 className="font-luxury text-lg font-bold text-[#F7F2E2]">Private Portfolio Vault &amp; Tathir Purification</h3>
-                            <p className="text-xs text-emerald-100/70">Protected with Argon2id + HttpOnly sessions. Zero tracking, zero ad networks.</p>
-                          </div>
+                          <h3 className="font-luxury text-lg font-bold text-[#F7F2E2]">Private Portfolio Vault &amp; Tathir Purification</h3>
                         </div>
-                        <p className="text-xs text-emerald-100/80 leading-relaxed">
-                          Single-stock screening and your Watchlist are always free with no account required. Create a free account if you want a private vault to track holdings, live P&amp;L, compliant weight, and exact annual dividend purification.
+                        <p className="text-sm text-emerald-100/80 leading-relaxed">
+                          Single-stock screening and your Watchlist are free with no account required. Create a free account anytime to track holdings, live P&amp;L, and exact annual dividend purification.
                         </p>
                       </div>
-                      <div className="flex flex-col sm:flex-row gap-3">
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                         {!currentUser && (
-                          <button
-                            type="button"
-                            onClick={() => completeOnboarding(true)}
-                            className="flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white font-semibold shadow-lg"
-                          >
-                            Create Free Vault Account
-                          </button>
+                          <div className="flex-1 flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => completeOnboarding(true)}
+                              className="flex-1 py-3.5 px-5 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] hover:brightness-110 text-white text-sm font-semibold shadow-lg"
+                            >
+                              Create Free Vault Account
+                            </button>
+                            <SecurityInfoIcon align="center" />
+                          </div>
                         )}
                         <button
                           type="button"
                           onClick={() => completeOnboarding(false)}
-                          className={`flex-1 py-3 px-4 rounded-xl font-semibold transition-all ${currentUser ? 'bg-gradient-to-r from-[#064E3B] to-[#10B981] text-white shadow-lg' : 'bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-[#F3DC8B]'}`}
+                          className={`flex-1 py-3.5 px-5 rounded-xl text-sm font-semibold transition-all ${currentUser ? 'bg-gradient-to-r from-[#064E3B] to-[#10B981] text-white shadow-lg' : 'bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-[#F3DC8B]'}`}
                         >
                           {currentUser ? 'Enter Screener Dashboard' : 'Continue Without Account'}
                         </button>
@@ -7338,12 +7379,12 @@ async def serve_whitepaper_pdf(download: bool = Query(False)):
         return FileResponse(
             WHITEPAPER_PDF_PATH,
             media_type="application/pdf",
-            filename="AuditMAL_Whitepaper_v1.0.pdf",
+            filename="AuditMAL_Whitepaper_v2.0.pdf",
         )
     return FileResponse(
         WHITEPAPER_PDF_PATH,
         media_type="application/pdf",
-        headers={"Content-Disposition": 'inline; filename="AuditMAL_Whitepaper_v1.0.pdf"'},
+        headers={"Content-Disposition": 'inline; filename="AuditMAL_Whitepaper_v2.0.pdf"'},
     )
 
 
