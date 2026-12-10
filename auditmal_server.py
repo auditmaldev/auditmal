@@ -581,7 +581,7 @@ def save_cached_quote(ticker: str, payload: Dict[str, Any]) -> None:
         logger.warning("SQLite quote cache write failed: %s", exc)
 
 
-CACHE_VERSION = "v9"
+CACHE_VERSION = "v10"
 
 
 def get_cached_audit(ticker: str, ttl_sec: int = 7776000) -> Optional[Dict[str, Any]]:
@@ -1045,6 +1045,61 @@ def _safe_float(val: Any) -> Optional[float]:
         return None
 
 
+_FALLBACK_FX_TO_USD: Dict[str, float] = {
+    "USD": 1.0,
+    "TWD": 0.0310,
+    "EUR": 1.08,
+    "GBP": 1.27,
+    "CAD": 0.72,
+    "JPY": 0.0066,
+    "CHF": 1.13,
+    "CNY": 0.138,
+    "RMB": 0.138,
+    "HKD": 0.128,
+    "KRW": 0.00072,
+    "INR": 0.0119,
+    "BRL": 0.175,
+    "AUD": 0.65,
+    "SEK": 0.095,
+    "DKK": 0.145,
+    "NOK": 0.092,
+    "SGD": 0.74,
+    "MXN": 0.050,
+    "ILS": 0.27,
+    "ZAR": 0.055,
+    "TRY": 0.029,
+}
+_FX_RATE_CACHE: Dict[str, Tuple[float, float]] = {}
+
+
+def _resolve_fx_to_usd(ccy: str, allow_yf: bool = True) -> Optional[float]:
+    code = (ccy or "USD").strip().upper()
+    if code == "USD":
+        return 1.0
+    now = time.time()
+    cached = _FX_RATE_CACHE.get(code)
+    if cached and (now - cached[1]) < 43200:
+        return cached[0]
+    if allow_yf:
+        try:
+            fx_t = yf.Ticker(f"{code}USD=X")
+            fx_val = _safe_float(getattr(fx_t.fast_info, "last_price", None))
+            if not fx_val:
+                fx_h = fx_t.history(period="5d")
+                if fx_h is not None and not fx_h.empty:
+                    fx_val = _safe_float(fx_h["Close"].iloc[-1])
+            if fx_val and fx_val > 0:
+                _FX_RATE_CACHE[code] = (fx_val, now)
+                return fx_val
+        except Exception as fx_exc:
+            logger.warning("Live FX lookup failed for %s->USD: %s", code, fx_exc)
+    fallback = _FALLBACK_FX_TO_USD.get(code)
+    if fallback:
+        _FX_RATE_CACHE[code] = (fallback, now)
+        return fallback
+    return None
+
+
 def _df_first_val(df: Any, candidate_rows: List[str]) -> Optional[float]:
     if df is None or getattr(df, "empty", True):
         return None
@@ -1145,19 +1200,10 @@ def _yf_fetch_quote_and_36m(sym: str, need_financials: bool = False) -> Dict[str
             inc = t.income_stmt
             bs = t.balance_sheet
             fin_ccy = (info.get("financialCurrency") or info.get("currency") or "USD").upper()
-            fx_rate = 1.0
-            if fin_ccy != "USD":
-                try:
-                    fx_t = yf.Ticker(f"{fin_ccy}USD=X")
-                    fx_val = _safe_float(getattr(fx_t.fast_info, "last_price", None))
-                    if not fx_val:
-                        fx_h = fx_t.history(period="5d")
-                        if fx_h is not None and not fx_h.empty:
-                            fx_val = _safe_float(fx_h["Close"].iloc[-1])
-                    if fx_val and fx_val > 0:
-                        fx_rate = fx_val
-                except Exception as fx_exc:
-                    logger.warning("FX conversion failed for %s (%s->USD): %s", sym, fin_ccy, fx_exc)
+            fx_rate = _resolve_fx_to_usd(fin_ccy, allow_yf=True)
+            if fx_rate is None:
+                logger.warning("No FX rate available for %s (%s->USD); skipping unnormalized statements", sym, fin_ccy)
+                return out
 
             rev_raw = _df_first_val(inc, ["Total Revenue", "Operating Revenue"]) or _safe_float(info.get("totalRevenue"))
             int_raw = _df_first_val(inc, ["Interest Income", "Interest Income Non Operating"])
@@ -1471,30 +1517,55 @@ class TickerbotClient:
                     return {}
                 raw_json = r.json()
                 entity_name = raw_json.get("entityName")
-                dei_facts = raw_json.get("facts", {}).get("dei", {})
-                facts = raw_json.get("facts", {}).get("us-gaap", {})
+                all_facts = raw_json.get("facts", {})
+                dei_facts = all_facts.get("dei", {})
+                us_facts = all_facts.get("us-gaap", {})
+                ifrs_facts = all_facts.get("ifrs-full", {})
         except Exception as exc:
             logger.warning("SEC XBRL fetch failed for CIK %s: %s", cik10, exc)
             return {}
 
-        def latest_usd(tags: List[str], annual_only: bool = False) -> Optional[float]:
+        def _pick_from_source(source: Dict[str, Any], tags: List[str], annual_only: bool = False) -> Optional[float]:
+            if not source:
+                return None
             for tag in tags:
-                node = facts.get(tag, {}).get("units", {}).get("USD", [])
-                if node:
+                units = source.get(tag, {}).get("units", {})
+                if not units:
+                    continue
+                # Prefer USD first, then any supported foreign reporting currency (e.g. TWD, EUR, GBP, JPY)
+                ordered_ccys = ["USD"] + [u for u in units.keys() if u != "USD" and u.upper() in _FALLBACK_FX_TO_USD]
+                for unit_key in ordered_ccys:
+                    node = units.get(unit_key) or []
+                    if not node:
+                        continue
                     filtered = [x for x in node if x.get("val") is not None and (not annual_only or x.get("form") in ("10-K", "20-F", "40-F"))]
                     if not filtered:
                         filtered = [x for x in node if x.get("val") is not None]
                     sorted_vals = sorted(filtered, key=lambda x: x.get("end", ""), reverse=True)
                     if sorted_vals:
-                        return float(sorted_vals[0]["val"])
+                        raw_val = float(sorted_vals[0]["val"])
+                        fx = _resolve_fx_to_usd(unit_key, allow_yf=False)
+                        if fx and fx > 0:
+                            return raw_val * fx
+            return None
+
+        def latest_usd(us_tags: List[str], ifrs_tags: Optional[List[str]] = None, annual_only: bool = False) -> Optional[float]:
+            val = _pick_from_source(us_facts, us_tags, annual_only=annual_only)
+            if val is not None:
+                return val
+            if ifrs_tags:
+                return _pick_from_source(ifrs_facts, ifrs_tags, annual_only=annual_only)
             return None
 
         def latest_shares() -> Optional[float]:
             candidates = [
                 (dei_facts, "EntityCommonStockSharesOutstanding"),
-                (facts, "CommonStockSharesOutstanding"),
-                (facts, "WeightedAverageNumberOfDilutedSharesOutstanding"),
-                (facts, "WeightedAverageNumberOfSharesOutstandingBasic"),
+                (us_facts, "CommonStockSharesOutstanding"),
+                (us_facts, "WeightedAverageNumberOfDilutedSharesOutstanding"),
+                (us_facts, "WeightedAverageNumberOfSharesOutstandingBasic"),
+                (ifrs_facts, "NumberOfSharesIssued"),
+                (ifrs_facts, "WeightedAverageShares"),
+                (ifrs_facts, "AdjustedWeightedAverageShares"),
             ]
             for source, tag in candidates:
                 node = source.get(tag, {}).get("units", {}).get("shares", [])
@@ -1510,37 +1581,35 @@ class TickerbotClient:
         extracted = {
             "entity_name": entity_name,
             "shares_outstanding": latest_shares(),
-            "total_revenue": latest_usd([
-                "RevenueFromContractWithCustomerExcludingAssessedTax",
-                "Revenues",
-                "SalesRevenueNet",
-            ], annual_only=True),
-            "interest_income": latest_usd([
-                "InvestmentIncomeInterest",
-                "InterestIncomeNonoperating",
-                "InterestAndDividendIncomeOperating",
-            ], annual_only=True),
-            "short_term_debt": latest_usd([
-                "ShortTermBorrowings",
-                "LongTermDebtCurrent",
-                "DebtCurrent",
-            ]),
-            "long_term_debt": latest_usd([
-                "LongTermDebtNoncurrent",
-                "LongTermDebt",
-            ]),
+            "total_revenue": latest_usd(
+                ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet"],
+                ["Revenue", "RevenueFromContractsWithCustomers", "RevenueFromSaleOfGoods"],
+                annual_only=True,
+            ),
+            "interest_income": latest_usd(
+                ["InvestmentIncomeInterest", "InterestIncomeNonoperating", "InterestAndDividendIncomeOperating"],
+                ["InterestRevenueCalculatedUsingEffectiveInterestMethod", "InterestIncome", "FinanceIncome", "InterestIncomeOnFinancialAssetsMeasuredAtAmortisedCost"],
+                annual_only=True,
+            ),
+            "short_term_debt": latest_usd(
+                ["ShortTermBorrowings", "LongTermDebtCurrent", "DebtCurrent"],
+                ["ShorttermBorrowings", "CurrentPortionOfLongtermBorrowings", "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings"],
+            ),
+            "long_term_debt": latest_usd(
+                ["LongTermDebtNoncurrent", "LongTermDebt"],
+                ["LongtermBorrowings", "NoncurrentPortionOfNoncurrentBondsIssued", "BondsIssued", "NoncurrentBorrowings", "Borrowings"],
+            ),
             "finance_leases": fin_lease_cur + fin_lease_non,
             "operating_leases": latest_usd(["OperatingLeaseLiability"]) or ((latest_usd(["OperatingLeaseLiabilityCurrent"]) or 0.0) + (latest_usd(["OperatingLeaseLiabilityNoncurrent"]) or 0.0)),
-            "cash": latest_usd([
-                "CashAndCashEquivalentsAtCarryingValue",
-                "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
-            ]),
-            "short_term_investments": latest_usd([
-                "MarketableSecuritiesCurrent",
-                "ShortTermInvestments",
-                "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
-            ]),
-            "total_assets": latest_usd(["Assets"]),
+            "cash": latest_usd(
+                ["CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"],
+                ["CashAndCashEquivalents", "Cash"],
+            ),
+            "short_term_investments": latest_usd(
+                ["MarketableSecuritiesCurrent", "ShortTermInvestments", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+                ["CurrentFinancialAssetsAtFairValueThroughProfitOrLoss", "CurrentFinancialAssetsAtAmortisedCost", "OtherCurrentFinancialAssets", "ShorttermInvestmentsClassifiedAsCashEquivalents"],
+            ),
+            "total_assets": latest_usd(["Assets"], ["Assets"]),
         }
         self._sec_facts_cache[cik10] = extracted
         return extracted
@@ -3998,7 +4067,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (borderlineReason || t1.impureRevenueRatioPct === null || t2.debtRatio36mPct === null || t2.cashRatio36mPct === null) {
         return { overallStatus: 'DOUBTFUL_AUDIT_REQUIRED', totalScore: null, t1Score: null, t2Score: null, t3Score: aiT3Score, hardGateTriggered: false, borderlineTriggered: Boolean(borderlineReason), hardGateReasons: [borderlineReason || 'Missing XBRL fields — manual review required.'] };
       }
-      const t3Score = Math.max(0, Math.min(30, Number(aiT3Score.toFixed(1))));
+      const t3Score = Math.max(0, Math.min(30, Number(Number(aiT3Score || 0).toFixed(1))));
       const totalScore = Math.min(100, Number((t1.score + t2.score + t3Score).toFixed(1)));
       const pitWarn = t2.pitVolatilityWarning;
       return {
@@ -4102,7 +4171,7 @@ HTML_PAGE = """<!DOCTYPE html>
           score: t2Score, debtRatio36mPct: debtPct36, debtToAssetsPct, cashRatio36mPct: cashPct36,
           pitVolatilityWarning,
           totalDebtUsd: data.total_debt, totalAssetsUsd: data.total_assets, cashAndMarketableUsd: data.cash_and_marketable,
-          xbrlCitation: debtPct36 !== null ? `Debt ${debtPct36.toFixed(2)}% (36M)${debtToAssetsPct !== null ? ` • ${debtToAssetsPct.toFixed(1)}% Assets` : ''} | Cash ${cashPct36.toFixed(2)}%` : 'Missing XBRL balance sheet'
+          xbrlCitation: (debtPct36 !== null || cashPct36 !== null) ? `Debt ${debtPct36 !== null ? `${debtPct36.toFixed(2)}%` : 'N/A'} (36M)${debtToAssetsPct !== null ? ` • ${debtToAssetsPct.toFixed(1)}% Assets` : ''} | Cash ${cashPct36 !== null ? `${cashPct36.toFixed(2)}%` : 'N/A'}` : 'Missing XBRL balance sheet'
         },
         tier3: {
           strictStatus: t3PassStrict ? 'PASS' : 'FAIL',
@@ -4428,14 +4497,20 @@ HTML_PAGE = """<!DOCTYPE html>
           } else {
             timeVal = rawLabel.slice(0, 10);
           }
+          const oVal = Number(b.o ?? b.open ?? closeVal);
+          const hVal = Number(b.h ?? b.high ?? closeVal);
+          const lVal = Number(b.l ?? b.low ?? closeVal);
+          const cVal = Number(closeVal);
+          const vVal = Number(b.v ?? b.volume ?? 0);
+          if (!Number.isFinite(oVal) || !Number.isFinite(hVal) || !Number.isFinite(lVal) || !Number.isFinite(cVal)) continue;
           map.set(timeVal, {
             time: timeVal,
             rawT: rawLabel,
-            open: Number(b.o ?? b.open ?? closeVal),
-            high: Number(b.h ?? b.high ?? closeVal),
-            low: Number(b.l ?? b.low ?? closeVal),
-            close: Number(closeVal),
-            volume: Number(b.v ?? b.volume ?? 0)
+            open: oVal,
+            high: hVal,
+            low: lVal,
+            close: cVal,
+            volume: Number.isFinite(vVal) ? vVal : 0
           });
         }
         return Array.from(map.values()).sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
@@ -4450,12 +4525,14 @@ HTML_PAGE = """<!DOCTYPE html>
         const el = containerRef.current;
         if (!el) return;
 
-        if (chartRef.current) {
-          chartRef.current.remove();
-          chartRef.current = null;
-        }
+        let ro = null;
+        try {
+          if (chartRef.current) {
+            chartRef.current.remove();
+            chartRef.current = null;
+          }
 
-        const chart = window.LightweightCharts.createChart(el, {
+          const chart = window.LightweightCharts.createChart(el, {
           width: el.clientWidth || 640,
           height: 320,
           layout: {
@@ -4537,20 +4614,24 @@ HTML_PAGE = """<!DOCTYPE html>
           setHoveredBar(lookupByTime.get(key) || null);
         });
 
-        const ro = typeof ResizeObserver !== 'undefined'
-          ? new ResizeObserver((entries) => {
-              for (const entry of entries) {
-                const w = Math.floor(entry.contentRect.width);
-                if (w > 0 && chartRef.current) chartRef.current.applyOptions({ width: w });
-              }
-            })
-          : null;
-        if (ro) ro.observe(el);
+          ro = typeof ResizeObserver !== 'undefined'
+            ? new ResizeObserver((entries) => {
+                for (const entry of entries) {
+                  const w = Math.floor(entry.contentRect.width);
+                  if (w > 0 && chartRef.current) chartRef.current.applyOptions({ width: w });
+                }
+              })
+            : null;
+          if (ro) ro.observe(el);
+        } catch (chartErr) {
+          console.error('Chart render fallback:', chartErr);
+          setLibAvailable(false);
+        }
 
         return () => {
-          if (ro) ro.disconnect();
+          try { if (ro) ro.disconnect(); } catch (_) {}
           if (chartRef.current) {
-            chartRef.current.remove();
+            try { chartRef.current.remove(); } catch (_) {}
             chartRef.current = null;
           }
         };
@@ -5343,7 +5424,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const [chartBars, setChartBars] = useState([]);
       const [prohibitedOpen, setProhibitedOpen] = useState(false);
       const [activeCapTab, setActiveCapTab] = useState('large');
-      const [disclaimerDismissed, setDisclaimerDismissed] = useState(() => sessionStorage.getItem('disclaimerDismissed') === 'true');
+      const [disclaimerDismissed, setDisclaimerDismissed] = useState(() => { try { return sessionStorage.getItem('disclaimerDismissed') === 'true'; } catch (_) { return false; } });
       const [dividendInput, setDividendInput] = useState('1000');
       const [auditedStocksMap, setAuditedStocksMap] = useState({});
       const [discoveryRows, setDiscoveryRows] = useState([]);
@@ -7182,7 +7263,7 @@ HTML_PAGE = """<!DOCTYPE html>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <span className={`px-3 py-1 rounded-full text-[10px] font-tabular font-bold tracking-wider uppercase ${statusBadgeClasses(activeEval.overallStatus)}`}>
-                              {activeEval.overallStatus === 'NON_COMPLIANT' ? '✕' : activeEval.overallStatus === 'DOUBTFUL_AUDIT_REQUIRED' ? '!' : '✓'} {activeEval.overallStatus.replace(/_/g, ' ')}
+                              {activeEval.overallStatus === 'NON_COMPLIANT' ? '✕' : activeEval.overallStatus === 'DOUBTFUL_AUDIT_REQUIRED' ? '!' : '✓'} {(activeEval.overallStatus || 'DOUBTFUL_AUDIT_REQUIRED').replace(/_/g, ' ')}
                             </span>
                             <button type="button" onClick={() => handleSelectTicker(selectedTicker, true)} disabled={isLoading} className="p-1.5 rounded-lg bg-[#080B09]/80 hover:bg-[#064E3B]/60 border border-[#D4AF37]/35 text-[#E9CE73] transition-colors disabled:opacity-50" title="Bypass cache and re-run live audit" aria-label="Re-audit stock">
                               <UiIcon name="refresh" className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
@@ -7243,7 +7324,7 @@ HTML_PAGE = """<!DOCTYPE html>
                                     <div key={idx} className="p-2.5 rounded-lg bg-[#0D1410] border border-emerald-950/90 space-y-1 text-[11px]">
                                       <div className="flex items-center justify-between gap-2">
                                         <span className="font-semibold text-white flex items-center gap-1.5 min-w-0"><UiIcon name={prohibitedIconName(svc.category)} className={`w-3.5 h-3.5 ${iconTone}`} /><span className="truncate">{svc.category}</span></span>
-                                        <span className={`font-tabular text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${sevBadge}`}>{svc.tier} • {svc.severity.replace(/_/g, ' ')}</span>
+                                        <span className={`font-tabular text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${sevBadge}`}>{svc.tier || 'Audit'} • {(svc.severity || 'FLAG').replace(/_/g, ' ')}</span>
                                       </div>
                                       <p className="text-emerald-100/70 leading-snug">{svc.detail}</p>
                                     </div>
@@ -7518,7 +7599,7 @@ HTML_PAGE = """<!DOCTYPE html>
                         {expandedTier === 3 && (
                           <div className="anim-fade px-3.5 pb-3.5 pt-2 border-t border-emerald-950/90 text-[11px] text-emerald-100/75 space-y-1 bg-[#080B09]/60">
                             <div><strong className="text-[#E9CE73]">Kinetic Weapons (SIPRI / PSC 10–14):</strong> {activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'FLAGGED (0% Cap)' : 'Clear'}</div>
-                            <div><strong className="text-[#E9CE73]">DoD Dual-Use Cloud/IT:</strong> {activeStock.tier3.dodRatioPct.toFixed(2)}% ({fmtUsd(activeStock.tier3.dodAwardsUsd)}, Cap &lt;1.00%)</div>
+                            <div><strong className="text-[#E9CE73]">DoD Dual-Use Cloud/IT:</strong> {Number(activeStock.tier3?.dodRatioPct || 0).toFixed(2)}% ({fmtUsd(activeStock.tier3?.dodAwardsUsd)}, Cap &lt;1.00%)</div>
                             <div><strong className="text-[#E9CE73]">PAC / Lobbying (4-Yr):</strong> {activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'FLAGGED' : (activeStock.tier3.pacApiChecked || activeStock.tier3.ldaApiChecked ? 'Verified Clear' : 'Registry & DoD Clear')}</div>
                             <div><strong className="text-[#E9CE73]">Geopolitical / AI Screen:</strong> {activeStock.tier3.geopoliticalFlag ? activeStock.tier3.geopoliticalFlag.summary : (currentReview.aiGeopoliticalFlag || 'Clear')}</div>
                           </div>
@@ -7748,7 +7829,38 @@ HTML_PAGE = """<!DOCTYPE html>
       );
     }
 
-    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    class AppErrorBoundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { hasError: false, message: '' };
+      }
+      static getDerivedStateFromError(error) {
+        return { hasError: true, message: error?.message || String(error || 'Unexpected UI error') };
+      }
+      componentDidCatch(error, info) {
+        console.error('AuditMAL UI error:', error, info);
+      }
+      render() {
+        if (this.state.hasError) {
+          return (
+            <div className="min-h-screen bg-[#080B09] text-[#E7EFEA] flex items-center justify-center p-6">
+              <div className="max-w-lg w-full rounded-2xl bg-[#0F1612] border border-[#D4AF37]/45 p-6 space-y-4 shadow-2xl">
+                <div className="text-xs font-tabular uppercase tracking-widest text-[#F3DC8B]">AuditMAL Recovery</div>
+                <h2 className="font-luxury text-2xl font-bold text-white">Something went wrong while rendering this stock</h2>
+                <p className="text-xs font-tabular text-red-300 bg-red-950/50 border border-red-500/35 rounded-xl p-3 break-words">{this.state.message}</p>
+                <div className="flex items-center gap-3">
+                  <button type="button" onClick={() => { window.location.href = '/'; }} className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#064E3B] to-[#10B981] text-white text-xs font-bold">Back to Overview</button>
+                  <button type="button" onClick={() => window.location.reload()} className="px-4 py-2 rounded-xl bg-[#080B09] border border-[#D4AF37]/45 text-[#F3DC8B] text-xs font-semibold">Reload Page</button>
+                </div>
+              </div>
+            </div>
+          );
+        }
+        return this.props.children;
+      }
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<AppErrorBoundary><App /></AppErrorBoundary>);
   </script>
 </body>
 </html>
