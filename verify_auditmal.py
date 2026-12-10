@@ -286,6 +286,13 @@ def main() -> int:
 
         r_gc_chart = client.get("/api/stock/GC%3DF/chart?tf=1Y")
         check("GET /api/stock/GC=F/chart?tf=1Y returns 200", r_gc_chart.status_code == 200, f"status={r_gc_chart.status_code}")
+        check(
+            "Commodity view includes commodity_meta and Futures Contracts Are Prohibited notice",
+            isinstance(gc_json.get("commodity_meta"), dict)
+            and gc_json["commodity_meta"].get("underlying_halal") is True
+            and "Futures Contracts Are Prohibited" in html,
+            f"meta={gc_json.get('commodity_meta')}",
+        )
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)

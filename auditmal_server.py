@@ -2959,6 +2959,11 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
             "lda_api_checked": False,
             "geopolitical_flag": None,
             "etf_holdings": None,
+            "commodity_meta": {
+                "underlying_halal": underlying_halal,
+                "ribawi": is_ribawi,
+                "alternatives": alts,
+            },
             "quarter": _current_quarter_key(),
         }
         return {
@@ -4531,6 +4536,7 @@ HTML_PAGE = """<!DOCTYPE html>
         exchange: data.exchange || 'US',
         cik: data.cik || 'SEC-EDGAR',
         assetType: data.asset_type || 'CS',
+        commodityMeta: data.commodity_meta || null,
         sector: data.sector || 'Public Equity',
         industry: data.industry || data.sic_description || 'Public Corporation',
         description: data.description || '',
@@ -7657,7 +7663,98 @@ HTML_PAGE = """<!DOCTYPE html>
                   <span className="px-3 py-1.5 rounded-lg bg-[#0F1612] border border-emerald-900/60 text-xs font-tabular text-emerald-200/75">{activeStock.quarter} • {activeStock.fromCache ? 'Quarterly Cache' : 'Live Audit'}</span>
                 </div>
 
-                {/* 3-Column Institutional Terminal Layout (3 / 6 / 3 on xl+) */}
+                {activeStock.assetType === 'COMMODITY' ? (
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                    {/* Commodity Live Price & OHLCV Chart */}
+                    <div className="lg:col-span-8 flex flex-col gap-5">
+                      <section className="card-teal-grad tile-hover rounded-2xl p-6 space-y-5">
+                        <div className="flex flex-wrap justify-between items-start gap-4">
+                          <div className="flex items-start gap-3.5 min-w-0">
+                            <TickerEmblem ticker={activeStock.ticker} size={48} />
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-tabular px-2.5 py-0.5 rounded-md bg-gradient-to-r from-[#064E3B] to-[#0F766E] border border-teal-400/45 text-white text-sm font-bold">{activeStock.ticker}</span>
+                                <span className="text-xs font-tabular text-teal-200/80">{activeStock.exchange}</span>
+                                <span className="text-xs font-tabular px-2.5 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/45">COMMODITY BENCHMARK</span>
+                                <button type="button" onClick={handleCopyShareLink} className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors ${copiedLink ? 'bg-[#064E3B]/75 border-[#10B981]/60 text-emerald-200' : 'bg-[#081210]/85 hover:bg-[#064E3B]/55 border-teal-800/70 hover:border-[#D4AF37]/50 text-teal-100'}`} title="Copy shareable link">
+                                  <UiIcon name={copiedLink ? 'check' : 'external-link'} className="w-3 h-3 text-[#D4AF37]" />
+                                  <span>{copiedLink ? 'Copied' : 'Share'}</span>
+                                </button>
+                              </div>
+                              <h2 className="font-luxury text-3xl font-bold text-[#F7F2E2] mt-1.5 leading-tight">{activeStock.name}</h2>
+                              <p className="text-sm text-teal-100/80 mt-1">{activeStock.industry || 'Commodity Benchmark Price'}</p>
+                            </div>
+                          </div>
+                          <div className="text-right font-tabular">
+                            <div className="text-3xl sm:text-4xl font-bold text-[#F7F2E2] tracking-tight">{activeStock.price ? `$${activeStock.price.toFixed(2)}` : 'N/A'}</div>
+                            <div className={`text-sm font-semibold mt-0.5 ${activeStock.change >= 0 ? 'text-emerald-300' : 'text-red-400'}`}>{activeStock.change >= 0 ? '+' : ''}{(activeStock.change || 0).toFixed(2)} ({activeStock.change >= 0 ? '+' : ''}{(activeStock.changePct || 0).toFixed(2)}%)</div>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-teal-800/50">
+                          <div className="flex flex-wrap gap-1.5">
+                            {['1D', '5D', '1M', '6M', 'YTD', '1Y', '5Y'].map((tf) => (
+                              <button key={tf} onClick={() => handleTimeframeChange(tf)} className={`px-3 py-1.5 rounded-lg font-tabular text-xs font-bold transition-all ${timeframe === tf ? 'bg-gradient-to-r from-[#F3DC8B] to-[#D4AF37] text-[#080B09]' : 'bg-[#080B09]/75 text-teal-100/75 hover:text-white border border-teal-900/60'}`}>{tf}</button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="relative">
+                          {((isLoading && !isReauditing) || chartLoading) && (
+                            <div className="absolute inset-0 z-20 rounded-xl bg-[#07110E]/78 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2.5 anim-fade">
+                              <div className="audit-spinner" />
+                              <div className="text-xs font-tabular font-semibold text-[#F3DC8B] tracking-wider uppercase">{isLoading ? `Loading ${selectedTicker} price data...` : `Loading ${timeframe} OHLCV bars...`}</div>
+                            </div>
+                          )}
+                          <TradingViewOHLCVChart bars={chartBars.length ? chartBars : (activeStock.historicalBars || [])} timeframe={timeframe} ticker={activeStock.ticker} />
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-teal-800/50 font-tabular">
+                          <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5"><span className="text-xs font-sans text-teal-200/75 block">Prev / Open</span><strong className="text-sm text-white mt-1 block">{activeStock.previousClose ? `$${activeStock.previousClose.toFixed(2)}` : 'N/A'} / {activeStock.open ? `$${activeStock.open.toFixed(2)}` : 'N/A'}</strong></div>
+                          <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5"><span className="text-xs font-sans text-teal-200/75 block">Day Range</span><strong className="text-sm text-white mt-1 block">{activeStock.dayLow && activeStock.dayHigh ? `$${activeStock.dayLow.toFixed(2)}–$${activeStock.dayHigh.toFixed(2)}` : 'N/A'}</strong></div>
+                          <div className="bg-[#081210]/90 border border-teal-900/60 rounded-xl p-3.5"><span className="text-xs font-sans text-teal-200/75 block">52W Range</span><strong className="text-sm text-white mt-1 block">{activeStock.w52Low && activeStock.w52High ? `$${activeStock.w52Low.toFixed(2)}–$${activeStock.w52High.toFixed(2)}` : 'N/A'}</strong></div>
+                        </div>
+                      </section>
+                    </div>
+
+                    {/* Commodity Shariah & Futures Notice Card */}
+                    <div className="lg:col-span-4 flex flex-col gap-5">
+                      <div className="rounded-2xl p-5 bg-red-950/55 border border-red-500/55 space-y-2.5">
+                        <div className="flex items-center gap-2 text-red-300">
+                          <UiIcon name="shield-alert" className="w-5 h-5 shrink-0" />
+                          <h3 className="font-luxury text-lg font-bold text-red-200">Futures Contracts Are Prohibited</h3>
+                        </div>
+                        <p className="text-sm text-red-100/90 leading-relaxed">
+                          This ticker (<span className="font-tabular font-semibold">{activeStock.ticker}</span>) is displayed strictly as a <strong className="text-white">market benchmark price</strong>. Exchange-traded futures contracts are <strong className="text-red-200">prohibited under AAOIFI Standards 20 &amp; 57</strong> due to deferred settlement of both countervalues (<em>Bay&apos; al-Kali bil-Kali</em>) and margin leverage.
+                        </p>
+                      </div>
+
+                      <div className="obsidian-card rounded-2xl p-5 space-y-4 border border-emerald-900/70">
+                        <div className="flex items-center justify-between gap-2 pb-3 border-b border-emerald-900/60">
+                          <span className="text-xs font-tabular uppercase tracking-[0.18em] text-[#D4AF37]">Physical Commodity Guide</span>
+                          <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-tabular font-bold ${activeStock.commodityMeta?.underlying_halal === false ? 'bg-red-950/80 text-red-300 border border-red-500/50' : 'bg-[#064E3B]/80 text-emerald-200 border border-[#10B981]/45'}`}>
+                            {activeStock.commodityMeta?.underlying_halal === false ? 'UNDERLYING: HARAM' : 'UNDERLYING: HALAL'}
+                          </span>
+                        </div>
+                        <div className="space-y-3 text-sm text-emerald-50/85 leading-relaxed">
+                          <p>{activeStock.description}</p>
+                          {activeStock.commodityMeta?.ribawi && (
+                            <div className="p-3 rounded-xl bg-[#D4AF37]/10 border border-[#D4AF37]/35 text-xs text-[#F3DC8B] leading-relaxed">
+                              <strong>Ribawi Metal Rule (AAOIFI Std 57):</strong> Gold and silver must be purchased on a spot basis with immediate settlement and 100% allocated physical backing—no leverage or unallocated IOUs.
+                            </div>
+                          )}
+                          {activeStock.commodityMeta?.alternatives && (
+                            <div className="p-3 rounded-xl bg-[#081210] border border-emerald-800/60 text-xs text-emerald-100/85 leading-relaxed">
+                              <span className="block font-tabular uppercase tracking-wider text-[10px] text-[#D4AF37] mb-1">Shariah-Aligned Access</span>
+                              {activeStock.commodityMeta.alternatives}
+                            </div>
+                          )}
+                        </div>
+                        <div className="pt-2 border-t border-emerald-900/60 text-[11px] text-emerald-200/65">
+                          Corporate equity ratios (0–100 index, debt/cash caps, and Tathir dividends) do not apply to physical commodities.
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                /* 3-Column Institutional Terminal Layout (3 / 6 / 3 on xl+) */
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
                   {/* COL 1: Compliance Verdict + Tathir Purification */}
                   <div className="lg:col-span-4 xl:col-span-3 flex flex-col gap-5">
@@ -8129,6 +8226,7 @@ HTML_PAGE = """<!DOCTYPE html>
                     </section>
                   </div>
                 </div>
+                )}
               </div>
             )}
 
