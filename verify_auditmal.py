@@ -319,6 +319,39 @@ def main() -> int:
             'href="/privacy"' in html and 'href="/terms"' in html and "openLegalPage" in html,
             "missing /privacy or /terms text links",
         )
+
+        # 8. Performance, Compression, ETag & L1/L2 Cache Optimizations
+        r_gz = client.get("/", headers={"Accept-Encoding": "gzip"})
+        etag = r_gz.headers.get("etag")
+        check(
+            "GET / returns GZip-compressed HTML with ETag",
+            r_gz.status_code == 200 and r_gz.headers.get("content-encoding") == "gzip" and bool(etag),
+            f"encoding={r_gz.headers.get('content-encoding')}, etag={etag}",
+        )
+        r_304 = client.get("/", headers={"If-None-Match": etag or ""})
+        check(
+            "GET / with matching If-None-Match returns 304 Not Modified",
+            r_304.status_code == 304,
+            f"status={r_304.status_code}",
+        )
+        r_fav_cc = client.get("/favicon.svg")
+        check(
+            "Static assets include Cache-Control max-age header",
+            "max-age=86400" in (r_fav_cc.headers.get("cache-control") or ""),
+            f"cache-control={r_fav_cc.headers.get('cache-control')}",
+        )
+        c1 = auditmal_server._get_http_client()
+        c2 = auditmal_server._get_http_client()
+        check("Pooled HTTP client returns shared singleton instance", c1 is c2, "different client instances")
+        auditmal_server.save_cached_quote("_TEST_OPT", {"price": 123.45})
+        q_hit = auditmal_server.get_cached_quote("_TEST_OPT", ttl_sec=60)
+        check("L1/L2 quote cache round-trip works", bool(q_hit and q_hit.get("price") == 123.45), f"q_hit={q_hit}")
+        auditmal_server.save_cached_review("_TEST_REV_FALLBACK", {"provider": "AUDITMAL ENGINE", "summaryText": "fallback"})
+        check(
+            "L1/L2 review cache ignores deterministic fallback entries",
+            auditmal_server.get_cached_review("_TEST_REV_FALLBACK") is None,
+            "fallback review should not be returned as cached",
+        )
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -26,8 +26,22 @@ import yfinance as yf
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
+
+_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+        _HTTP_CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=30, keepalive_expiry=30.0),
+            timeout=httpx.Timeout(12.0, connect=5.0),
+            follow_redirects=True,
+        )
+    return _HTTP_CLIENT
 
 try:
     import psycopg as _psycopg
@@ -189,11 +203,11 @@ async def _build_commodity_spot_meta(
 
     if oanda_sym and FINNHUB_API_KEY:
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                r = await client.get(
-                    "https://finnhub.io/api/v1/quote",
-                    params={"symbol": oanda_sym, "token": FINNHUB_API_KEY},
-                )
+            r = await _get_http_client().get(
+                "https://finnhub.io/api/v1/quote",
+                params={"symbol": oanda_sym, "token": FINNHUB_API_KEY},
+                timeout=4.0,
+            )
             if r.status_code == 200:
                 sp = _safe_float((r.json() or {}).get("c"))
                 if sp and sp > 0:
@@ -320,33 +334,17 @@ def _current_quarter_key() -> str:
 # ---------------------------------------------------------------------------
 def init_db() -> None:
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS quote_cache (
-                ticker TEXT PRIMARY KEY,
-                quote_json TEXT NOT NULL,
-                updated_at REAL NOT NULL
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        for tbl, key_col, val_col in (
+            ("quote_cache", "ticker", "quote_json"),
+            ("audit_cache", "cache_key", "audit_json"),
+            ("review_cache", "cache_key", "review_json"),
+        ):
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {tbl} ({key_col} TEXT PRIMARY KEY, {val_col} TEXT NOT NULL, updated_at REAL NOT NULL)"
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS audit_cache (
-                cache_key TEXT PRIMARY KEY,
-                audit_json TEXT NOT NULL,
-                updated_at REAL NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS review_cache (
-                cache_key TEXT PRIMARY KEY,
-                review_json TEXT NOT NULL,
-                updated_at REAL NOT NULL
-            )
-            """
-        )
 
 
 PERMANENT_ADMIN_EMAIL_HASHES = frozenset(
@@ -673,88 +671,71 @@ def init_user_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_usage_key_day ON chat_usage(quota_key, day_key)")
 
 
-def get_cached_quote(ticker: str, ttl_sec: int = 60) -> Optional[Dict[str, Any]]:
+CACHE_VERSION = "v11"
+_L1_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_L1_CACHE_MAX = 600
+
+
+def _l1_put(ns: str, key: str, ts: float, val: Dict[str, Any]) -> None:
+    if len(_L1_CACHE) >= _L1_CACHE_MAX:
+        oldest = min(_L1_CACHE, key=lambda k: _L1_CACHE[k][0])
+        _L1_CACHE.pop(oldest, None)
+    _L1_CACHE[(ns, key)] = (ts, val)
+
+
+def _cache_get(table: str, key_col: str, val_col: str, key: str, ttl_sec: int) -> Optional[Dict[str, Any]]:
+    now = time.time()
+    hit = _L1_CACHE.get((table, key))
+    if hit and (now - hit[0] < ttl_sec):
+        return dict(hit[1])
     try:
         with sqlite3.connect(DB_PATH) as conn:
-            row = conn.execute(
-                "SELECT quote_json, updated_at FROM quote_cache WHERE ticker = ?",
-                (ticker.upper(),),
-            ).fetchone()
-            if row and (time.time() - row[1] < ttl_sec):
-                return json.loads(row[0])
+            row = conn.execute(f"SELECT {val_col}, updated_at FROM {table} WHERE {key_col} = ?", (key,)).fetchone()
+            if row and (now - row[1] < ttl_sec):
+                data = json.loads(row[0])
+                _l1_put(table, key, row[1], data)
+                return dict(data)
     except Exception as exc:
-        logger.warning("SQLite quote cache read failed: %s", exc)
+        logger.warning("SQLite %s read failed: %s", table, exc)
     return None
+
+
+def _cache_set(table: str, key_col: str, val_col: str, key: str, payload: Dict[str, Any]) -> None:
+    now = time.time()
+    _l1_put(table, key, now, dict(payload))
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(f"INSERT OR REPLACE INTO {table} ({key_col}, {val_col}, updated_at) VALUES (?, ?, ?)", (key, json.dumps(payload), now))
+    except Exception as exc:
+        logger.warning("SQLite %s write failed: %s", table, exc)
+
+
+def get_cached_quote(ticker: str, ttl_sec: int = 60) -> Optional[Dict[str, Any]]:
+    return _cache_get("quote_cache", "ticker", "quote_json", ticker.upper(), ttl_sec)
 
 
 def save_cached_quote(ticker: str, payload: Dict[str, Any]) -> None:
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO quote_cache (ticker, quote_json, updated_at) VALUES (?, ?, ?)",
-                (ticker.upper(), json.dumps(payload), time.time()),
-            )
-    except Exception as exc:
-        logger.warning("SQLite quote cache write failed: %s", exc)
-
-
-CACHE_VERSION = "v11"
+    _cache_set("quote_cache", "ticker", "quote_json", ticker.upper(), payload)
 
 
 def get_cached_audit(ticker: str, ttl_sec: int = 7776000) -> Optional[Dict[str, Any]]:
-    key = f"{ticker.upper()}_{_current_quarter_key()}_{CACHE_VERSION}"
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            row = conn.execute(
-                "SELECT audit_json, updated_at FROM audit_cache WHERE cache_key = ?",
-                (key,),
-            ).fetchone()
-            if row and (time.time() - row[1] < ttl_sec):
-                return json.loads(row[0])
-    except Exception as exc:
-        logger.warning("SQLite audit cache read failed: %s", exc)
-    return None
+    return _cache_get("audit_cache", "cache_key", "audit_json", f"{ticker.upper()}_{_current_quarter_key()}_{CACHE_VERSION}", ttl_sec)
 
 
 def save_cached_audit(ticker: str, payload: Dict[str, Any]) -> None:
-    key = f"{ticker.upper()}_{_current_quarter_key()}_{CACHE_VERSION}"
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO audit_cache (cache_key, audit_json, updated_at) VALUES (?, ?, ?)",
-                (key, json.dumps(payload), time.time()),
-            )
-    except Exception as exc:
-        logger.warning("SQLite audit cache write failed: %s", exc)
+    _cache_set("audit_cache", "cache_key", "audit_json", f"{ticker.upper()}_{_current_quarter_key()}_{CACHE_VERSION}", payload)
 
 
 def get_cached_review(cache_key: str, max_age_sec: int = 2592000) -> Optional[Dict[str, Any]]:
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            row = conn.execute(
-                "SELECT review_json, updated_at FROM review_cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
-            if row and (time.time() - row[1] < max_age_sec):
-                data = json.loads(row[0])
-                if data.get("provider") in ("DETERMINISTIC_TEMPLATE_FALLBACK", "AUDITMAL ENGINE"):
-                    return None
-                data["cached"] = True
-                return data
-    except Exception as exc:
-        logger.warning("SQLite review cache read failed: %s", exc)
-    return None
+    data = _cache_get("review_cache", "cache_key", "review_json", cache_key, max_age_sec)
+    if not data or data.get("provider") in ("DETERMINISTIC_TEMPLATE_FALLBACK", "AUDITMAL ENGINE"):
+        return None
+    data["cached"] = True
+    return data
 
 
 def save_cached_review(cache_key: str, review: Dict[str, Any]) -> None:
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO review_cache (cache_key, review_json, updated_at) VALUES (?, ?, ?)",
-                (cache_key, json.dumps(review), time.time()),
-            )
-    except Exception as exc:
-        logger.warning("SQLite review cache write failed: %s", exc)
+    _cache_set("review_cache", "cache_key", "review_json", cache_key, review)
 
 
 # ---------------------------------------------------------------------------
@@ -1430,8 +1411,7 @@ class TickerbotClient:
             raise TickerbotError(401, "Missing TICKERBOT_API_KEY in server .env")
         url = f"{TICKERBOT_BASE_URL}{path}"
         try:
-            async with httpx.AsyncClient(timeout=12.0) as client:
-                resp = await client.request(method, url, headers=self.headers, **kwargs)
+            resp = await _get_http_client().request(method, url, headers=self.headers, timeout=12.0, **kwargs)
         except httpx.HTTPError as exc:
             raise TickerbotError(503, f"Upstream data provider temporarily unavailable: {exc}")
 
@@ -1495,11 +1475,12 @@ class TickerbotClient:
 
         if len(all_items) < 500:
             try:
-                async with httpx.AsyncClient(timeout=12.0) as client:
-                    r = await client.get(
-                        "https://www.sec.gov/files/company_tickers_exchange.json",
-                        headers={"User-Agent": SEC_USER_AGENT},
-                    )
+                r = await _get_http_client().get(
+                    "https://www.sec.gov/files/company_tickers_exchange.json",
+                    headers={"User-Agent": SEC_USER_AGENT},
+                    timeout=12.0,
+                )
+                if True:
                     if r.status_code == 200:
                         sec_json = r.json()
                         fields = sec_json.get("fields", [])
@@ -1609,11 +1590,12 @@ class TickerbotClient:
             if (item.get("ticker") or "").upper() == sym_u and item.get("cik"):
                 return str(item["cik"]).zfill(10)
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                r = await client.get(
-                    "https://www.sec.gov/files/company_tickers_exchange.json",
-                    headers={"User-Agent": SEC_USER_AGENT},
-                )
+            r = await _get_http_client().get(
+                "https://www.sec.gov/files/company_tickers_exchange.json",
+                headers={"User-Agent": SEC_USER_AGENT},
+                timeout=8.0,
+            )
+            if True:
                 if r.status_code == 200:
                     sec_json = r.json()
                     idx = {f: i for i, f in enumerate(sec_json.get("fields", []))}
@@ -1633,8 +1615,8 @@ class TickerbotClient:
 
         url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik10}.json"
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                r = await client.get(url, headers={"User-Agent": SEC_USER_AGENT})
+            r = await _get_http_client().get(url, headers={"User-Agent": SEC_USER_AGENT}, timeout=8.0)
+            if True:
                 if r.status_code != 200:
                     return {}
                 raw_json = r.json()
@@ -1747,22 +1729,23 @@ async def _usaspending_query(search_names: List[str], psc_require: List[List[str
     if not clean_terms:
         return 0.0
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(
-                "https://api.usaspending.gov/api/v2/search/spending_by_award/",
-                json={
-                    "fields": ["Award ID", "Award Amount", "generated_internal_id"],
-                    "filters": {
-                        "recipient_search_text": clean_terms,
-                        "award_type_codes": ["A", "B", "C", "D"],
-                        "agencies": [{"type": "awarding", "tier": "toptier", "name": "Department of Defense"}],
-                        "time_period": [{"start_date": start_dt.isoformat(), "end_date": end_dt.isoformat(), "date_type": "action_date"}],
-                        "psc_codes": {"require": psc_require},
-                    },
-                    "limit": 100,
-                    "page": 1,
+        resp = await _get_http_client().post(
+            "https://api.usaspending.gov/api/v2/search/spending_by_award/",
+            json={
+                "fields": ["Award ID", "Award Amount", "generated_internal_id"],
+                "filters": {
+                    "recipient_search_text": clean_terms,
+                    "award_type_codes": ["A", "B", "C", "D"],
+                    "agencies": [{"type": "awarding", "tier": "toptier", "name": "Department of Defense"}],
+                    "time_period": [{"start_date": start_dt.isoformat(), "end_date": end_dt.isoformat(), "date_type": "action_date"}],
+                    "psc_codes": {"require": psc_require},
                 },
-            )
+                "limit": 100,
+                "page": 1,
+            },
+            timeout=5.0,
+        )
+        if True:
             if resp.status_code == 200:
                 results = resp.json().get("results") or []
                 seen_ids = set()
@@ -1788,10 +1771,12 @@ async def _check_openfec_pac(clean_name: str) -> Dict[str, Any]:
     api_key = OPENFEC_API_KEY or "DEMO_KEY"
     min_date = (datetime.date.today() - datetime.timedelta(days=1461)).isoformat()
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
+        client = _get_http_client()
+        if True:
             r = await client.get(
                 "https://api.open.fec.gov/v1/committees/",
                 params={"api_key": api_key, "q": clean_name, "per_page": 10},
+                timeout=4.0,
             )
             if r.status_code != 200:
                 return {"checked": False, "disbursements_usd": 0.0, "matched_pac": None}
@@ -1800,6 +1785,7 @@ async def _check_openfec_pac(clean_name: str) -> Dict[str, Any]:
                 sb = await client.get(
                     "https://api.open.fec.gov/v1/schedules/schedule_b/",
                     params={"api_key": api_key, "committee_id": cid, "min_date": min_date, "per_page": 100},
+                    timeout=4.0,
                 )
                 if sb.status_code == 200:
                     for row in (sb.json().get("results") or []):
@@ -1818,12 +1804,13 @@ async def _check_senate_lda(clean_name: str) -> Dict[str, Any]:
     min_year = datetime.date.today().year - 4
     headers = {"Authorization": f"Token {LDA_API_KEY}"} if LDA_API_KEY else {}
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            r = await client.get(
-                "https://lda.gov/api/v1/contributions/",
-                headers=headers,
-                params={"registrant_name": clean_name, "filing_year_after": min_year},
-            )
+        r = await _get_http_client().get(
+            "https://lda.gov/api/v1/contributions/",
+            headers=headers,
+            params={"registrant_name": clean_name, "filing_year_after": min_year},
+            timeout=4.0,
+        )
+        if True:
             if r.status_code == 200:
                 for filing in (r.json().get("results") or []):
                     for item in (filing.get("contribution_items") or []):
@@ -1891,6 +1878,7 @@ app = FastAPI(
     redoc_url=None if IS_PROD else "/redoc",
     openapi_url=None if IS_PROD else "/openapi.json",
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -1898,6 +1886,16 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-CSRF-Token"],
 )
+
+
+@app.on_event("shutdown")
+async def shutdown_http_client():
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+        await _HTTP_CLIENT.aclose()
+        _HTTP_CLIENT = None
+
+
 init_db()
 init_user_db()
 tb = TickerbotClient()
@@ -2579,8 +2577,7 @@ async def _yahoo_v8_chart_fallback(sym: str, tf: str = "1Y") -> Dict[str, Any]:
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         try:
             url = f"https://{host}/v8/finance/chart/{quote_plus(sym)}"
-            async with httpx.AsyncClient(timeout=7.0, headers=headers) as client:
-                resp = await client.get(url, params={"range": rng, "interval": interval})
+            resp = await _get_http_client().get(url, params={"range": rng, "interval": interval}, headers=headers, timeout=7.0)
             if resp.status_code != 200:
                 continue
             payload = resp.json() or {}
@@ -2707,18 +2704,19 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any],
         headers = {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_API_SECRET}
         res: Dict[str, Any] = {}
         try:
-            async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
+            client = _get_http_client()
+            if True:
                 snap_url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(sym)}/snapshot"
                 bars_url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(sym)}/bars"
                 reqs = [
-                    client.get(snap_url, params={"feed": "iex"}),
+                    client.get(snap_url, params={"feed": "iex"}, headers=headers, timeout=8.0),
                     client.get(bars_url, params={
                         "timeframe": "1Month",
                         "start": (now - datetime.timedelta(days=1100)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "limit": 40,
                         "adjustment": "split",
                         "feed": "iex",
-                    }),
+                    }, headers=headers, timeout=8.0),
                 ]
                 need_1y = (not skip_1y_bars) and ((not q.get("bars")) or (q.get("fifty_two_week_low") is None))
                 if need_1y:
@@ -2728,7 +2726,7 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any],
                         "limit": 300,
                         "adjustment": "split",
                         "feed": "iex",
-                    }))
+                    }, headers=headers, timeout=8.0))
                 responses = await asyncio.gather(*reqs, return_exceptions=True)
                 if not isinstance(responses[0], Exception) and responses[0].status_code == 200:
                     snap = responses[0].json() or {}
@@ -2772,11 +2770,12 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any],
             return {}
         res: Dict[str, Any] = {}
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            client = _get_http_client()
+            if True:
                 reqs = [
-                    client.get("https://finnhub.io/api/v1/stock/profile2", params={"symbol": sym, "token": FINNHUB_API_KEY}),
-                    client.get("https://finnhub.io/api/v1/quote", params={"symbol": sym, "token": FINNHUB_API_KEY}),
-                    client.get("https://finnhub.io/api/v1/stock/metric", params={"symbol": sym, "metric": "all", "token": FINNHUB_API_KEY}),
+                    client.get("https://finnhub.io/api/v1/stock/profile2", params={"symbol": sym, "token": FINNHUB_API_KEY}, timeout=8.0),
+                    client.get("https://finnhub.io/api/v1/quote", params={"symbol": sym, "token": FINNHUB_API_KEY}, timeout=8.0),
+                    client.get("https://finnhub.io/api/v1/stock/metric", params={"symbol": sym, "metric": "all", "token": FINNHUB_API_KEY}, timeout=8.0),
                 ]
                 responses = await asyncio.gather(*reqs, return_exceptions=True)
                 if not isinstance(responses[0], Exception) and responses[0].status_code == 200:
@@ -2899,6 +2898,9 @@ def _normalize_adr_quote_metrics(q: Dict[str, Any]) -> Dict[str, Any]:
     return q
 
 
+_INFLIGHT_AUDITS: Dict[Tuple[str, bool], asyncio.Task] = {}
+
+
 @app.get("/api/stock/{ticker}")
 async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: bool = Query(False)):
     sym = _validate_ticker(ticker)
@@ -2912,6 +2914,22 @@ async def audit_stock(ticker: str, refresh: bool = Query(False), skip_chart: boo
                 oldest_rk = min(_REFRESH_LAST_TS, key=_REFRESH_LAST_TS.get)
                 _REFRESH_LAST_TS.pop(oldest_rk, None)
             _REFRESH_LAST_TS[f"stock:{sym}"] = now
+    if not refresh:
+        sf_key = (sym, bool(skip_chart))
+        existing = _INFLIGHT_AUDITS.get(sf_key)
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+        task = asyncio.create_task(_audit_stock_impl(sym, False, skip_chart))
+        _INFLIGHT_AUDITS[sf_key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if _INFLIGHT_AUDITS.get(sf_key) is task:
+                _INFLIGHT_AUDITS.pop(sf_key, None)
+    return await _audit_stock_impl(sym, refresh, skip_chart)
+
+
+async def _audit_stock_impl(sym: str, refresh: bool, skip_chart: bool):
 
     # 1. Live Quote & 36M Market Cap (cached 60s in SQLite unless refresh=true)
     prev_quote_cached = get_cached_quote(sym, ttl_sec=3600) if (refresh and skip_chart) else None
@@ -3612,67 +3630,76 @@ async def generate_analyst_review(
         f"DATA:\n{json.dumps(compact_context)}"
     )
 
-    provider_choice = _resolve_ai_provider()
-
-    if provider_choice == "gemini" and GEMINI_API_KEY:
-        deprecated_models = {"gemini-2.5-flash", "gemini-2.5-flash-lite"}
-        model_candidates = []
-        for m in (GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash"):
-            if m and m not in deprecated_models and m not in model_candidates:
-                model_candidates.append(m)
-        for model_name in model_candidates:
-            for attempt in range(2):
-                try:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-                    async with httpx.AsyncClient(timeout=20.0) as client:
-                        resp = await client.post(
-                            url,
-                            headers={"x-goog-api-key": GEMINI_API_KEY},
-                            json={
-                                "contents": [{"parts": [{"text": prompt}]}],
-                                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-                            },
-                        )
-                    if resp.status_code == 200:
-                        candidates = resp.json().get("candidates") or []
-                        raw_text = candidates[0]["content"]["parts"][0]["text"].strip()
-                        if raw_text.startswith("```"):
-                            raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.S).strip()
-                        m_json = re.search(r"\{.*\}", raw_text, flags=re.S)
-                        parsed_json = json.loads(m_json.group(0) if m_json else raw_text)
-                        result = _parse_ai_review_payload(parsed_json, req, f"GEMINI ({model_name})")
-                        if result:
-                            save_cached_review(cache_key, result)
-                            return result
-                        break
-                    elif resp.status_code in (429, 500, 503) and attempt == 0:
-                        await asyncio.sleep(1.0)
-                        continue
-                    else:
-                        logger.warning("Gemini model %s returned HTTP %s: %s", model_name, resp.status_code, resp.text[:200])
-                        break
-                except Exception as exc:
-                    logger.warning("Gemini model %s attempt %d failed (%s).", model_name, attempt + 1, exc)
-                    if attempt == 0:
-                        await asyncio.sleep(0.8)
-
-    if provider_choice == "ollama" or not GEMINI_API_KEY:
+    raw_text, provider_label = await _call_llm_text(prompt, json_mode=True, temperature=0.1, retries=2)
+    if raw_text:
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post(
-                    OLLAMA_URL,
-                    json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False, "format": "json"},
-                )
-            if resp.status_code == 200:
-                parsed = json.loads(resp.json().get("response", "{}"))
-                result = _parse_ai_review_payload(parsed, req, f"OLLAMA_LOCAL ({OLLAMA_MODEL})")
-                if result:
-                    save_cached_review(cache_key, result)
-                    return result
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.S).strip() if raw_text.startswith("```") else raw_text
+            m_json = re.search(r"\{.*\}", cleaned, flags=re.S)
+            parsed_json = json.loads(m_json.group(0) if m_json else cleaned)
+            result = _parse_ai_review_payload(parsed_json, req, provider_label)
+            if result:
+                save_cached_review(cache_key, result)
+                return result
         except Exception as exc:
-            logger.info("Ollama unavailable (%s); using deterministic grounded fallback.", exc)
+            logger.warning("LLM review JSON parse failed (%s): %s", provider_label, exc)
 
     return _deterministic_review_dict(req, provider="AUDITMAL ENGINE")
+
+
+async def _call_llm_text(
+    prompt: str,
+    json_mode: bool = False,
+    temperature: float = 0.2,
+    max_tokens: Optional[int] = None,
+    retries: int = 1,
+) -> Tuple[Optional[str], str]:
+    provider_choice = _resolve_ai_provider()
+    client = _get_http_client()
+    if provider_choice == "gemini" and GEMINI_API_KEY:
+        deprecated = {"gemini-2.5-flash", "gemini-2.5-flash-lite"}
+        models = list(dict.fromkeys(m for m in (GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash") if m and m not in deprecated))
+        gen_cfg: Dict[str, Any] = {"temperature": temperature}
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+        if max_tokens:
+            gen_cfg["maxOutputTokens"] = max_tokens
+        for model_name in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            for attempt in range(retries):
+                try:
+                    resp = await client.post(
+                        url,
+                        headers={"x-goog-api-key": GEMINI_API_KEY},
+                        json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg},
+                        timeout=20.0,
+                    )
+                    if resp.status_code == 200:
+                        cands = resp.json().get("candidates") or []
+                        if cands:
+                            return cands[0]["content"]["parts"][0]["text"].strip(), f"GEMINI ({model_name})"
+                        break
+                    if resp.status_code in (429, 500, 503) and attempt + 1 < retries:
+                        await asyncio.sleep(1.0)
+                        continue
+                    logger.warning("Gemini model %s returned HTTP %s: %s", model_name, resp.status_code, resp.text[:200])
+                    break
+                except Exception as exc:
+                    logger.warning("Gemini model %s attempt %d failed (%s).", model_name, attempt + 1, exc)
+                    if attempt + 1 < retries:
+                        await asyncio.sleep(0.8)
+    if provider_choice == "ollama" or not GEMINI_API_KEY:
+        try:
+            body: Dict[str, Any] = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False}
+            if json_mode:
+                body["format"] = "json"
+            resp = await client.post(OLLAMA_URL, json=body, timeout=15.0)
+            if resp.status_code == 200:
+                txt = (resp.json().get("response") or "").strip()
+                if txt:
+                    return txt, f"OLLAMA_LOCAL ({OLLAMA_MODEL})" if json_mode else f"OLLAMA ({OLLAMA_MODEL})"
+        except Exception as exc:
+            logger.info("Ollama unavailable (%s); using deterministic grounded fallback.", exc)
+    return None, "AUDITMAL ENGINE"
 
 
 ASK_FREE_DAILY_LIMIT = max(1, int(os.getenv("ASK_FREE_DAILY_LIMIT", "3")))
@@ -3829,51 +3856,7 @@ async def ask_auditmal_chat(
         + f"USER QUESTION: {question}\n\nANSWER:"
     )
 
-    answer_text = None
-    used_provider = "AUDITMAL ENGINE"
-    provider_choice = _resolve_ai_provider()
-
-    if provider_choice == "gemini" and GEMINI_API_KEY:
-        deprecated_models = {"gemini-2.5-flash", "gemini-2.5-flash-lite"}
-        model_candidates = []
-        for m in (GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash"):
-            if m and m not in deprecated_models and m not in model_candidates:
-                model_candidates.append(m)
-        for model_name in model_candidates:
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-                async with httpx.AsyncClient(timeout=20.0) as client:
-                    resp = await client.post(
-                        url,
-                        headers={"x-goog-api-key": GEMINI_API_KEY},
-                        json={
-                            "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {"temperature": 0.25, "maxOutputTokens": 450},
-                        },
-                    )
-                if resp.status_code == 200:
-                    cands = resp.json().get("candidates") or []
-                    if cands:
-                        answer_text = cands[0]["content"]["parts"][0]["text"].strip()
-                        used_provider = f"GEMINI ({model_name})"
-                        break
-            except Exception as exc:
-                logger.warning("Ask AuditMAL Gemini %s failed: %s", model_name, exc)
-
-    if not answer_text and (provider_choice == "ollama" or not GEMINI_API_KEY):
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post(
-                    OLLAMA_URL,
-                    json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False},
-                )
-            if resp.status_code == 200:
-                answer_text = (resp.json().get("response") or "").strip()
-                if answer_text:
-                    used_provider = f"OLLAMA ({OLLAMA_MODEL})"
-        except Exception as exc:
-            logger.info("Ask AuditMAL Ollama unavailable (%s); using grounded fallback.", exc)
-
+    answer_text, used_provider = await _call_llm_text(prompt, json_mode=False, temperature=0.25, max_tokens=450, retries=1)
     if not answer_text:
         answer_text = _deterministic_ask_reply(compact_ctx, question)
 
@@ -3988,41 +3971,21 @@ async def _build_portfolio_summary(user_id: int) -> Dict[str, Any]:
             (user_id,),
         ).fetchall()
 
-    holdings_out: List[Dict[str, Any]] = []
-    total_value = 0.0
-    total_cost = 0.0
-    compliant_value = 0.0
-    total_dividends = 0.0
-    total_tathir_due = 0.0
-
-    for ticker, shares, avg_cost, dividends_received, updated_at in rows:
+    async def _lookup_holding(row: Tuple[Any, ...]) -> Dict[str, Any]:
+        ticker, shares, avg_cost, dividends_received, updated_at = row
         sym = ticker.upper()
         try:
-            stock = await audit_stock(sym, refresh=False)
+            stock = await audit_stock(sym, refresh=False, skip_chart=True)
         except Exception as exc:
             logger.warning("Portfolio lookup failed for %s: %s", sym, exc)
             stock = {"ticker": sym, "company_name": sym, "price": avg_cost}
-
-        price = _safe_float(stock.get("price"))
-        if price is None:
-            price = avg_cost
+        price = _safe_float(stock.get("price")) or avg_cost
         market_value = round(shares * price, 2)
         cost_basis = round(shares * avg_cost, 2)
         pnl = round(market_value - cost_basis, 2)
-        pnl_pct = round((pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
-
         snap = _evaluate_holding_snapshot(stock)
         impure_pct = snap["impure_revenue_pct"]
-        tathir_due = round(dividends_received * ((impure_pct or 0.0) / 100.0), 2)
-
-        total_value += market_value
-        total_cost += cost_basis
-        total_dividends += dividends_received
-        total_tathir_due += tathir_due
-        if snap["status"].startswith("COMPLIANT"):
-            compliant_value += market_value
-
-        holdings_out.append({
+        return {
             "ticker": sym,
             "company_name": stock.get("company_name") or sym,
             "shares": shares,
@@ -4031,20 +3994,19 @@ async def _build_portfolio_summary(user_id: int) -> Dict[str, Any]:
             "market_value": market_value,
             "cost_basis": cost_basis,
             "unrealized_pnl": pnl,
-            "unrealized_pnl_pct": pnl_pct,
+            "unrealized_pnl_pct": round((pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0,
             "dividends_received": dividends_received,
             "impure_revenue_pct": impure_pct,
-            "tathir_due": tathir_due,
+            "tathir_due": round(dividends_received * ((impure_pct or 0.0) / 100.0), 2),
             "compliance_status": snap["status"],
             "updated_at": updated_at,
-        })
+        }
 
-    total_value = round(total_value, 2)
-    total_cost = round(total_cost, 2)
+    holdings_out = list(await asyncio.gather(*[_lookup_holding(r) for r in rows])) if rows else []
+    total_value = round(sum(h["market_value"] for h in holdings_out), 2)
+    total_cost = round(sum(h["cost_basis"] for h in holdings_out), 2)
     total_pnl = round(total_value - total_cost, 2)
-    total_pnl_pct = round((total_pnl / total_cost) * 100.0, 2) if total_cost > 0 else 0.0
-    compliant_weight_pct = round((compliant_value / total_value) * 100.0, 1) if total_value > 0 else 0.0
-
+    compliant_value = sum(h["market_value"] for h in holdings_out if h["compliance_status"].startswith("COMPLIANT"))
     return {
         "holdings": holdings_out,
         "summary": {
@@ -4052,10 +4014,10 @@ async def _build_portfolio_summary(user_id: int) -> Dict[str, Any]:
             "total_value": total_value,
             "total_cost": total_cost,
             "total_pnl": total_pnl,
-            "total_pnl_pct": total_pnl_pct,
-            "compliant_weight_pct": compliant_weight_pct,
-            "total_dividends_received": round(total_dividends, 2),
-            "total_tathir_due": round(total_tathir_due, 2),
+            "total_pnl_pct": round((total_pnl / total_cost) * 100.0, 2) if total_cost > 0 else 0.0,
+            "compliant_weight_pct": round((compliant_value / total_value) * 100.0, 1) if total_value > 0 else 0.0,
+            "total_dividends_received": round(sum(h["dividends_received"] for h in holdings_out), 2),
+            "total_tathir_due": round(sum(h["tathir_due"] for h in holdings_out), 2),
         },
     }
 
@@ -4112,13 +4074,21 @@ APPROVED_CANDIDATES_STRICT = ["HIMS", "AMD", "SMCI", "ACLS", "TSM", "ENPH", "SNP
 APPROVED_CANDIDATES_STANDARD = ["AMD", "TSM", "NVDA", "AAPL", "HIMS", "SMCI", "ACLS", "ENPH"]
 
 
+_APPROVED_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_APPROVED_CACHE_TTL = 300.0
+
+
 @app.get("/api/approved")
 async def get_approved_stocks(mode: str = Query("STRICT", pattern="^(STRICT|STANDARD)$")):
+    now = time.time()
+    cached = _APPROVED_CACHE.get(mode)
+    if cached and (now - cached[0] < _APPROVED_CACHE_TTL):
+        return cached[1]
     candidates = APPROVED_CANDIDATES_STANDARD if mode == "STANDARD" else APPROVED_CANDIDATES_STRICT
 
     async def _screen_one(sym: str) -> Optional[Dict[str, Any]]:
         try:
-            stock = await audit_stock(sym, refresh=False)
+            stock = await audit_stock(sym, refresh=False, skip_chart=True)
         except Exception as exc:
             logger.warning("Approved list lookup failed for %s: %s", sym, exc)
             return None
@@ -4147,8 +4117,10 @@ async def get_approved_stocks(mode: str = Query("STRICT", pattern="^(STRICT|STAN
         }
 
     results = await asyncio.gather(*[_screen_one(s) for s in candidates])
-    approved = [r for r in results if r is not None]
-    return {"results": approved, "mode": mode}
+    payload = {"results": [r for r in results if r is not None], "mode": mode}
+    if payload["results"]:
+        _APPROVED_CACHE[mode] = (now, payload)
+    return payload
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -4161,6 +4133,8 @@ HTML_PAGE = """<!DOCTYPE html>
   <link rel="shortcut icon" href="/favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="preconnect" href="https://unpkg.com" crossorigin />
+  <link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600;8..60,700&display=swap" rel="stylesheet" />
   <script src="https://cdn.tailwindcss.com"></script>
   <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
@@ -8748,11 +8722,10 @@ async def _alpaca_chart_bars(sym: str, tf: str) -> List[Dict[str, Any]]:
     }
     headers = {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_API_SECRET}
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
-            resp = await client.get(url, params=params)
-            if resp.status_code != 200:
-                return []
-            raw_bars = resp.json().get("bars") or []
+        resp = await _get_http_client().get(url, params=params, headers=headers, timeout=8.0)
+        if resp.status_code != 200:
+            return []
+        raw_bars = resp.json().get("bars") or []
         if tf == "1D" and raw_bars:
             latest_day = str(raw_bars[-1].get("t") or "")[:10]
             day_bars = [b for b in raw_bars if str(b.get("t") or "").startswith(latest_day)]
@@ -8789,11 +8762,10 @@ async def _alpaca_batch_snapshots(tickers: List[str]) -> Dict[str, Dict[str, flo
     headers = {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_API_SECRET}
     out: Dict[str, Dict[str, float]] = {}
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers=headers) as client:
-            resp = await client.get(url, params={"symbols": ",".join(tickers), "feed": "iex"})
-            if resp.status_code != 200:
-                return {}
-            data = resp.json() or {}
+        resp = await _get_http_client().get(url, params={"symbols": ",".join(tickers), "feed": "iex"}, headers=headers, timeout=8.0)
+        if resp.status_code != 200:
+            return {}
+        data = resp.json() or {}
         for sym, snap in data.items():
             if not isinstance(snap, dict):
                 continue
@@ -8940,46 +8912,28 @@ async def _fetch_sec_recent_filings(cik: str) -> List[Dict[str, Any]]:
     url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
     items: List[Dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": SEC_USER_AGENT}) as client:
-            resp = await client.get(url)
-            if resp.status_code != 200:
-                return []
-            data = resp.json()
-        recent = (data.get("filings") or {}).get("recent") or {}
-        forms = recent.get("form") or []
-        dates = recent.get("filingDate") or []
-        accessions = recent.get("accessionNumber") or []
-        docs = recent.get("primaryDocument") or []
-        descs = recent.get("primaryDocDescription") or []
+        resp = await _get_http_client().get(url, headers={"User-Agent": SEC_USER_AGENT}, timeout=8.0)
+        if resp.status_code != 200:
+            return []
+        recent = ((resp.json().get("filings") or {}).get("recent")) or {}
+        forms, dates, accessions = recent.get("form") or [], recent.get("filingDate") or [], recent.get("accessionNumber") or []
+        docs, descs = recent.get("primaryDocument") or [], recent.get("primaryDocDescription") or []
         for i in range(min(len(forms), len(dates), len(accessions))):
             form = str(forms[i] or "").strip()
             if form not in _SEC_FORM_LABELS:
                 continue
-            fdate = str(dates[i] or "").strip()
-            acc = str(accessions[i] or "").strip()
-            acc_nodash = acc.replace("-", "")
+            fdate, acc = str(dates[i] or "").strip(), str(accessions[i] or "").strip()
             pdoc = str(docs[i] if i < len(docs) else "").strip()
             pdesc = str(descs[i] if i < len(descs) else "").strip()
             filing_url = (
-                f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nodash}/{pdoc}"
-                if pdoc
-                else f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik10}&type={quote_plus(form)}"
+                f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{pdoc}"
+                if pdoc else f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik10}&type={quote_plus(form)}"
             )
             try:
                 ts = datetime.datetime.strptime(fdate, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc).timestamp()
             except Exception:
                 ts = 0.0
-            label = _SEC_FORM_LABELS[form]
-            title = f"SEC Form {form} — {pdesc or label}"
-            items.append({
-                "kind": "sec",
-                "badge": f"SEC {form}",
-                "source": "U.S. SEC EDGAR",
-                "title": title,
-                "url": filing_url,
-                "published_label": fdate,
-                "published_ts": ts,
-            })
+            items.append(_news_item("U.S. SEC EDGAR", f"SEC Form {form} — {pdesc or _SEC_FORM_LABELS[form]}", filing_url, fdate, ts, kind="sec", badge=f"SEC {form}"))
             if len(items) >= 6:
                 break
     except Exception as exc:
@@ -8987,50 +8941,42 @@ async def _fetch_sec_recent_filings(cik: str) -> List[Dict[str, Any]]:
     return items
 
 
+_CORP_SUFFIX_RE = re.compile(r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|Co\.?|Holdings|Group|Class [A-Z]|Incorporated)\b", re.I)
+
+
+def _clean_company_name(company_name: str) -> str:
+    return _CORP_SUFFIX_RE.sub("", company_name or "").strip(" ,.-/")
+
+
+def _news_item(source: str, title: str, url: str, pub_label: str, ts: float, kind: str = "rss", badge: str = "NEWS") -> Dict[str, Any]:
+    return {"kind": kind, "badge": badge, "source": source, "title": title, "url": url, "published_label": pub_label, "published_ts": ts}
+
+
 async def _fetch_google_news_rss(ticker: str, company_name: str) -> List[Dict[str, Any]]:
-    clean_name = re.sub(r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|Co\.?|Holdings|Group|Class [A-Z])\b", "", company_name or "", flags=re.I).strip(" ,.-/")
-    query = f'"{clean_name}" OR {ticker} stock' if clean_name and len(clean_name) >= 3 else f"{ticker} stock"
+    clean_name = _clean_company_name(company_name)
+    query = f'"{clean_name}" OR {ticker} stock' if len(clean_name) >= 3 else f"{ticker} stock"
     rss_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
     items: List[Dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": SEC_USER_AGENT}) as client:
-            resp = await client.get(rss_url)
-            if resp.status_code != 200:
-                return []
-            root = ET.fromstring(resp.text)
-        for el in root.findall("./channel/item"):
-            raw_title = (el.findtext("title") or "").strip()
-            link = (el.findtext("link") or "").strip()
-            pub_raw = (el.findtext("pubDate") or "").strip()
+        resp = await _get_http_client().get(rss_url, headers={"User-Agent": SEC_USER_AGENT}, timeout=8.0)
+        if resp.status_code != 200:
+            return []
+        for el in ET.fromstring(resp.text).findall("./channel/item"):
+            raw_title, link, pub_raw = (el.findtext("title") or "").strip(), (el.findtext("link") or "").strip(), (el.findtext("pubDate") or "").strip()
             source_el = el.find("source")
             source_name = (source_el.text or "").strip() if source_el is not None and source_el.text else "News Publisher"
             if not raw_title or not link:
                 continue
-            # Strictly metadata only: strip trailing publisher suffix from headline; never reproduce article body/snippets.
-            if source_name and raw_title.endswith(f" - {source_name}"):
-                headline = raw_title[: -(len(source_name) + 3)].strip()
-            else:
-                headline = raw_title
-            ts = 0.0
-            pub_label = "Recent"
+            headline = raw_title[: -(len(source_name) + 3)].strip() if source_name and raw_title.endswith(f" - {source_name}") else raw_title
+            ts, pub_label = 0.0, "Recent"
             if pub_raw:
                 try:
                     dt = parsedate_to_datetime(pub_raw)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=datetime.timezone.utc)
-                    ts = dt.timestamp()
-                    pub_label = dt.strftime("%b %d")
+                    dt = dt.replace(tzinfo=datetime.timezone.utc) if dt.tzinfo is None else dt
+                    ts, pub_label = dt.timestamp(), dt.strftime("%b %d")
                 except Exception:
                     pass
-            items.append({
-                "kind": "rss",
-                "badge": "NEWS",
-                "source": source_name,
-                "title": headline,
-                "url": link,
-                "published_label": pub_label,
-                "published_ts": ts,
-            })
+            items.append(_news_item(source_name, headline, link, pub_label, ts))
             if len(items) >= 8:
                 break
     except Exception as exc:
@@ -9042,43 +8988,27 @@ async def _fetch_finnhub_company_news(ticker: str, company_name: str = "") -> Li
     if not FINNHUB_API_KEY:
         return []
     today = datetime.date.today()
-    from_dt = (today - datetime.timedelta(days=21)).isoformat()
-    url = "https://finnhub.io/api/v1/company-news"
-    items: List[Dict[str, Any]] = []
-    clean_name = re.sub(r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|Co\.?|Holdings|Group|Class [A-Z]|Incorporated)\b", "", company_name or "", flags=re.I).strip(" ,.-/")
-    name_tokens = [w.lower() for w in re.split(r"\s+", clean_name) if len(w) >= 3]
+    name_tokens = [w.lower() for w in re.split(r"\s+", _clean_company_name(company_name)) if len(w) >= 3][:2]
     sym_pat = re.compile(rf"\b{re.escape(ticker)}\b", re.I)
+    items: List[Dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(url, params={"symbol": ticker, "from": from_dt, "to": today.isoformat(), "token": FINNHUB_API_KEY})
-            if resp.status_code != 200:
-                return []
-            rows = resp.json() or []
-        for r in rows:
-            headline = str(r.get("headline") or "").strip()
-            summary = str(r.get("summary") or "").strip()
-            link = str(r.get("url") or "").strip()
-            source = str(r.get("source") or "Finnhub").strip()
-            ts = float(r.get("datetime") or 0.0)
+        resp = await _get_http_client().get(
+            "https://finnhub.io/api/v1/company-news",
+            params={"symbol": ticker, "from": (today - datetime.timedelta(days=21)).isoformat(), "to": today.isoformat(), "token": FINNHUB_API_KEY},
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return []
+        for r in (resp.json() or []):
+            headline, link = str(r.get("headline") or "").strip(), str(r.get("url") or "").strip()
             if not headline or not link:
                 continue
-            # Filter out unrelated sector roundups loosely tagged by Finnhub
-            blob = f"{headline} {summary}"
-            blob_low = blob.lower()
-            matches_sym = bool(sym_pat.search(blob))
-            matches_name = bool(name_tokens and any(tok in blob_low for tok in name_tokens[:2]))
-            if not (matches_sym or matches_name):
+            blob = f"{headline} {str(r.get('summary') or '').strip()}"
+            if not (sym_pat.search(blob) or (name_tokens and any(tok in blob.lower() for tok in name_tokens))):
                 continue
+            ts = float(r.get("datetime") or 0.0)
             pub_label = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%b %d") if ts > 0 else "Recent"
-            items.append({
-                "kind": "rss",
-                "badge": "NEWS",
-                "source": source,
-                "title": headline,
-                "url": link,
-                "published_label": pub_label,
-                "published_ts": ts,
-            })
+            items.append(_news_item(str(r.get("source") or "Finnhub").strip(), headline, link, pub_label, ts))
             if len(items) >= 8:
                 break
     except Exception as exc:
@@ -9089,80 +9019,57 @@ async def _fetch_finnhub_company_news(ticker: str, company_name: str = "") -> Li
 async def _fetch_marketaux_news(ticker: str) -> List[Dict[str, Any]]:
     if not MARKETAUX_API_KEY:
         return []
-    url = "https://api.marketaux.com/v1/news/all"
     items: List[Dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(url, params={"symbols": ticker, "filter_entities": "true", "language": "en", "limit": 8, "api_token": MARKETAUX_API_KEY})
-            if resp.status_code != 200:
-                return []
-            rows = (resp.json() or {}).get("data") or []
-        for r in rows:
-            headline = str(r.get("title") or "").strip()
-            link = str(r.get("url") or "").strip()
-            source = str(r.get("source") or "Marketaux").strip()
-            pub_raw = str(r.get("published_at") or "").strip()
+        resp = await _get_http_client().get(
+            "https://api.marketaux.com/v1/news/all",
+            params={"symbols": ticker, "filter_entities": "true", "language": "en", "limit": 8, "api_token": MARKETAUX_API_KEY},
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return []
+        for r in ((resp.json() or {}).get("data") or []):
+            headline, link = str(r.get("title") or "").strip(), str(r.get("url") or "").strip()
             if not headline or not link:
                 continue
-            ts = 0.0
-            pub_label = "Recent"
+            ts, pub_label, pub_raw = 0.0, "Recent", str(r.get("published_at") or "").strip()
             if pub_raw:
                 try:
                     dt = datetime.datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
-                    ts = dt.timestamp()
-                    pub_label = dt.strftime("%b %d")
+                    ts, pub_label = dt.timestamp(), dt.strftime("%b %d")
                 except Exception:
                     pass
-            items.append({
-                "kind": "rss",
-                "badge": "NEWS",
-                "source": source,
-                "title": headline,
-                "url": link,
-                "published_label": pub_label,
-                "published_ts": ts,
-            })
+            items.append(_news_item(str(r.get("source") or "Marketaux").strip(), headline, link, pub_label, ts))
     except Exception as exc:
         logger.warning("Marketaux news fetch failed for %s: %s", ticker, exc)
     return items
 
 
 async def _fetch_gdelt_news(ticker: str, company_name: str) -> List[Dict[str, Any]]:
-    clean_name = re.sub(r"\b(Inc\.?|Corp\.?|Corporation|Ltd\.?|PLC|Co\.?|Holdings|Group|Class [A-Z])\b", "", company_name or "", flags=re.I).strip(" ,.-/")
-    q = f'"{clean_name}" sourcelang:eng' if clean_name and len(clean_name) >= 3 else f"{ticker} stock sourcelang:eng"
-    url = "https://api.gdeltproject.org/api/v2/doc/doc"
+    clean_name = _clean_company_name(company_name)
+    q = f'"{clean_name}" sourcelang:eng' if len(clean_name) >= 3 else f"{ticker} stock sourcelang:eng"
     items: List[Dict[str, Any]] = []
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": SEC_USER_AGENT}) as client:
-            resp = await client.get(url, params={"query": q, "mode": "ArtList", "maxrecords": 8, "format": "json", "sort": "DateDesc"})
-            if resp.status_code != 200:
-                return []
-            rows = (resp.json() or {}).get("articles") or []
-        for r in rows:
-            headline = str(r.get("title") or "").strip()
-            link = str(r.get("url") or "").strip()
-            source = str(r.get("domain") or "GDELT").strip()
-            seen = str(r.get("seendate") or "").strip()
+        resp = await _get_http_client().get(
+            "https://api.gdeltproject.org/api/v2/doc/doc",
+            params={"query": q, "mode": "ArtList", "maxrecords": 8, "format": "json", "sort": "DateDesc"},
+            headers={"User-Agent": SEC_USER_AGENT},
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return []
+        for r in ((resp.json() or {}).get("articles") or []):
+            headline, link = str(r.get("title") or "").strip(), str(r.get("url") or "").strip()
             if not headline or not link:
                 continue
-            ts = 0.0
-            pub_label = "Recent"
+            ts, pub_label, seen = 0.0, "Recent", str(r.get("seendate") or "").strip()
             if seen:
                 try:
                     dt = datetime.datetime.strptime(seen[:15], "%Y%m%dT%H%M%S").replace(tzinfo=datetime.timezone.utc)
-                    ts = dt.timestamp()
-                    pub_label = dt.strftime("%b %d")
+                    ts, pub_label = dt.timestamp(), dt.strftime("%b %d")
                 except Exception:
                     pass
-            items.append({
-                "kind": "rss",
-                "badge": "NEWS",
-                "source": source,
-                "title": headline,
-                "url": link,
-                "published_label": pub_label,
-                "published_ts": ts,
-            })
+            items.append(_news_item(str(r.get("domain") or "GDELT").strip(), headline, link, pub_label, ts))
     except Exception as exc:
         logger.warning("GDELT news fetch failed for %s: %s", ticker, exc)
     return items
@@ -9220,20 +9127,14 @@ async def get_stock_news(
 async def serve_whitepaper_pdf(download: bool = Query(False)):
     if not os.path.isfile(WHITEPAPER_PDF_PATH):
         raise HTTPException(status_code=404, detail="Whitepaper PDF not found on server.")
+    cache_hdr = {"Cache-Control": "public, max-age=86400"}
     if download:
-        return FileResponse(
-            WHITEPAPER_PDF_PATH,
-            media_type="application/pdf",
-            filename="AuditMAL_Whitepaper_v2.0.pdf",
-        )
-    return FileResponse(
-        WHITEPAPER_PDF_PATH,
-        media_type="application/pdf",
-        headers={"Content-Disposition": 'inline; filename="AuditMAL_Whitepaper_v2.0.pdf"'},
-    )
+        return FileResponse(WHITEPAPER_PDF_PATH, media_type="application/pdf", filename="AuditMAL_Whitepaper_v2.0.pdf", headers=cache_hdr)
+    return FileResponse(WHITEPAPER_PDF_PATH, media_type="application/pdf", headers={**cache_hdr, "Content-Disposition": 'inline; filename="AuditMAL_Whitepaper_v2.0.pdf"'})
 
 
 FAVICON_SVG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favicon.svg")
+_HTML_ETAG = f'"{hashlib.sha256(HTML_PAGE.encode("utf-8")).hexdigest()[:16]}"'
 
 
 @app.get("/favicon.svg")
@@ -9241,15 +9142,17 @@ FAVICON_SVG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fav
 async def serve_favicon():
     if not os.path.isfile(FAVICON_SVG_PATH):
         raise HTTPException(status_code=404, detail="Favicon not found.")
-    return FileResponse(FAVICON_SVG_PATH, media_type="image/svg+xml")
+    return FileResponse(FAVICON_SVG_PATH, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/", response_class=HTMLResponse)
 @app.get("/stock/{ticker}", response_class=HTMLResponse)
 @app.get("/privacy", response_class=HTMLResponse)
 @app.get("/terms", response_class=HTMLResponse)
-async def serve_app(ticker: Optional[str] = None):
-    return HTML_PAGE
+async def serve_app(request: Request, ticker: Optional[str] = None):
+    if request.headers.get("if-none-match") == _HTML_ETAG:
+        return Response(status_code=304, headers={"ETag": _HTML_ETAG, "Cache-Control": "no-cache"})
+    return HTMLResponse(content=HTML_PAGE, headers={"ETag": _HTML_ETAG, "Cache-Control": "no-cache"})
 
 
 if __name__ == "__main__":
