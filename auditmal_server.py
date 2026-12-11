@@ -6834,9 +6834,9 @@ HTML_PAGE = """<!DOCTYPE html>
         <div className="min-h-screen bg-[#080B09] text-[#E7EFEA] flex flex-col relative">
           <GirihBackground />
           {!disclaimerDismissed && (
-            <div className="relative z-50 bg-[#0F1612] border-b border-[#D4AF37]/35 px-4 py-2 text-[11px] flex justify-between items-center gap-3 text-[#E9CE73]">
-              <span><strong className="text-[#D4AF37] uppercase tracking-wider mr-1.5">Informational &amp; Fiqh Research Only:</strong> All compliance scores, financial ratios, and market data are for educational and religious screening research only — not financial, investment, legal, or tax advice.</span>
-              <button onClick={dismissDisclaimer} className="px-2 py-0.5 rounded hover:bg-[#D4AF37]/15 text-[#D4AF37] font-bold transition-colors" aria-label="Dismiss disclaimer">✕</button>
+            <div className="relative z-50 bg-[#0B110E] border-b border-[#D4AF37]/20 px-4 sm:px-6 lg:px-8 py-1.5 text-[11px] flex justify-between items-center gap-3 text-emerald-100/65">
+              <span className="truncate sm:whitespace-normal"><span className="text-[#D4AF37] font-semibold uppercase tracking-[0.14em] mr-2">Research Only</span>All compliance scores, financial ratios, and market data are for educational and Shariah screening research — not financial, legal, or tax advice.</span>
+              <button onClick={dismissDisclaimer} className="text-emerald-100/45 hover:text-[#D4AF37] text-xs font-medium transition-colors shrink-0" aria-label="Dismiss disclaimer">✕</button>
             </div>
           )}
           {(isLoading || chartLoading || approvedLoading) && (
@@ -6844,56 +6844,69 @@ HTML_PAGE = """<!DOCTYPE html>
               <div className="top-progress-bar" />
             </div>
           )}
-          <header className="sticky top-0 z-40 backdrop-blur-xl bg-[#080B09]/88 border-b border-[#D4AF37]/20">
-            <div className="w-full max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+          <header className="sticky top-0 z-40 backdrop-blur-xl bg-[#080B09]/92 border-b border-[#D4AF37]/20">
+            <div className="w-full max-w-[2000px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4 lg:gap-6">
               <button onClick={goHome} className="flex items-center gap-3 text-left group shrink-0">
-                <RubElHizbBrandMark size={38} />
+                <RubElHizbBrandMark size={34} />
                 <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-luxury text-2xl font-bold tracking-wide gold-text-grad leading-none">AuditMAL</span>
-                    <span className="hidden sm:inline-block text-[9px] font-tabular uppercase tracking-[0.18em] px-2 py-0.5 rounded-full bg-[#D4AF37]/12 text-[#E9CE73] border border-[#D4AF37]/35">WP v2.0</span>
+                  <div className="flex items-baseline gap-2">
+                    <span className="font-luxury text-[22px] font-bold tracking-wide gold-text-grad leading-none">AuditMAL</span>
+                    <span className="hidden sm:inline text-[10px] font-tabular uppercase tracking-[0.18em] text-[#D4AF37]/65">v2.0</span>
                   </div>
-                  <div className="flex items-center gap-1.5 text-[10px] text-emerald-200/60 mt-0.5">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] inline-block" />
-                    <span>{backendStatus || 'AAOIFI 21/59 • Private-Wealth Screener'}</span>
+                  <div className="flex items-center gap-1.5 text-[10px] text-emerald-200/55 mt-0.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] inline-block shrink-0" />
+                    <span className="truncate max-w-[190px] sm:max-w-[260px]">{backendStatus || 'AAOIFI 21/59 • Private-Wealth Screener'}</span>
                   </div>
                 </div>
               </button>
 
               <button
                 onClick={() => setCmdPaletteOpen(true)}
-                className="flex-1 max-w-md flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-emerald-900/70 hover:border-[#D4AF37]/50 text-xs text-emerald-100/60 transition-all shadow-inner"
+                className="flex-1 max-w-md h-9 flex items-center justify-between gap-3 px-3.5 rounded-lg bg-[#0C1310] hover:bg-[#101A15] border border-emerald-900/60 hover:border-[#D4AF37]/45 text-xs text-emerald-100/55 hover:text-emerald-100/80 transition-colors"
               >
-                <span className="flex items-center gap-2 truncate">
-                  <svg className="w-4 h-4 text-[#D4AF37] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z" /></svg>
-                  <span className="truncate">Search ticker, company, or ETF...</span>
+                <span className="flex items-center gap-2.5 truncate">
+                  <svg className="w-3.5 h-3.5 text-[#D4AF37]/80 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z" /></svg>
+                  <span className="truncate">Search stocks, ETFs, or commodities...</span>
                 </span>
-                <kbd className="hidden sm:inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-[#080B09] border border-[#D4AF37]/30 text-[10px] font-tabular text-[#E9CE73] shrink-0">⌘K</kbd>
+                <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-[#080B09] border border-emerald-900/70 text-[10px] font-tabular text-[#D4AF37]/80 shrink-0">⌘K</kbd>
               </button>
 
-              <div className="flex items-center gap-2 shrink-0">
-                <div className="hidden md:flex items-center bg-[#0F1612] p-1 rounded-xl border border-emerald-900/70 text-[11px] font-semibold">
-                  <button onClick={() => setPolicyMode('STRICT')} className={`px-3 py-1 rounded-lg transition-all ${policyMode === 'STRICT' ? 'bg-gradient-to-r from-[#D4AF37] to-[#B89228] text-[#080B09] shadow-sm' : 'text-emerald-100/70 hover:text-white'}`}>Strict</button>
-                  <button onClick={() => setPolicyMode('STANDARD')} className={`px-3 py-1 rounded-lg transition-all ${policyMode === 'STANDARD' ? 'bg-gradient-to-r from-[#D4AF37] to-[#B89228] text-[#080B09] shadow-sm' : 'text-emerald-100/70 hover:text-white'}`}>Standard</button>
+              <nav className="flex items-center gap-4 lg:gap-5 shrink-0" aria-label="Primary navigation">
+                <div className="hidden md:flex items-center gap-4 h-16 text-xs font-medium">
+                  <button
+                    onClick={() => setPolicyMode('STRICT')}
+                    className={`h-full inline-flex items-center border-b-2 transition-colors ${policyMode === 'STRICT' ? 'border-[#D4AF37] text-[#F3DC8B] font-semibold' : 'border-transparent text-emerald-100/55 hover:text-emerald-100'}`}
+                  >
+                    Strict
+                  </button>
+                  <button
+                    onClick={() => setPolicyMode('STANDARD')}
+                    className={`h-full inline-flex items-center border-b-2 transition-colors ${policyMode === 'STANDARD' ? 'border-[#D4AF37] text-[#F3DC8B] font-semibold' : 'border-transparent text-emerald-100/55 hover:text-emerald-100'}`}
+                  >
+                    Standard
+                  </button>
                 </div>
+
+                <span className="hidden md:block h-4 w-px bg-emerald-900/70" aria-hidden="true" />
+
                 <button
                   onClick={() => setWhitepaperOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/35 hover:border-[#D4AF37]/70 text-xs font-semibold text-[#E9CE73] transition-all"
+                  className="hidden lg:inline-flex items-center gap-1.5 text-xs font-medium text-emerald-100/75 hover:text-[#F3DC8B] transition-colors"
                   title="Read &amp; Download Screening Whitepaper (PDF)"
                 >
-                  <UiIcon name="file-text" className="w-4 h-4 text-[#D4AF37]" />
-                  <span className="hidden lg:inline">Whitepaper</span>
+                  <span>Whitepaper</span>
                 </button>
+
                 <div ref={watchlistRef} className="relative">
                   <button
                     onClick={() => setWatchlistOpen((o) => !o)}
-                    className={`inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${watchlistOpen ? 'bg-[#D4AF37]/20 border-[#D4AF37]/70 text-[#F3DC8B]' : 'bg-[#0F1612] hover:bg-[#131D17] border-[#D4AF37]/35 hover:border-[#D4AF37]/70 text-[#E9CE73]'}`}
+                    className={`inline-flex items-center gap-1.5 text-xs font-medium transition-colors ${watchlistOpen ? 'text-[#F3DC8B]' : 'text-emerald-100/75 hover:text-[#F3DC8B]'}`}
                     title="Starred Watchlist"
                     aria-label="Open Watchlist"
                   >
-                    <svg className="w-4 h-4 text-[#D4AF37]" fill={watchlist.length > 0 ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.9"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg>
+                    <svg className="w-3.5 h-3.5 text-[#D4AF37]" fill={watchlist.length > 0 ? 'currentColor' : 'none'} viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.9"><path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.499a.562.562 0 011.04 0l2.125 5.111a.563.563 0 00.475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 00-.182.557l1.285 5.385a.562.562 0 01-.84.61l-4.725-2.885a.563.563 0 00-.586 0L6.982 20.54a.562.562 0 01-.84-.61l1.285-5.386a.562.562 0 00-.182-.557l-4.204-3.602a.563.563 0 01.321-.988l5.518-.442a.563.563 0 00.475-.345L11.48 3.5z" /></svg>
                     <span className="hidden sm:inline">Watchlist</span>
-                    <span className="font-tabular text-[10px] px-1.5 py-0.5 rounded-full bg-[#080B09]/80 text-[#E9CE73] border border-[#D4AF37]/35">{watchlist.length}</span>
+                    <span className="font-tabular text-[11px] text-[#D4AF37]/80">{watchlist.length}</span>
                   </button>
                   {watchlistOpen && (
                     <div className="anim-fade absolute right-0 mt-2 w-80 sm:w-96 bg-[#0B120E] text-[#E7EFEA] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.85)] border border-[#D4AF37]/40 overflow-hidden z-50">
@@ -6954,12 +6967,15 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
                 <button
                   onClick={() => { refreshPortfolio(); setPortfolioOpen(true); }}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#064E3B]/55 hover:bg-[#064E3B]/85 border border-[#10B981]/35 hover:border-[#D4AF37]/55 text-sm font-semibold text-emerald-100 transition-all"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-100/80 hover:text-[#F3DC8B] transition-colors"
                 >
-                  <svg className="w-4 h-4 text-[#D4AF37]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" /></svg>
+                  <svg className="w-3.5 h-3.5 text-[#D4AF37]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" /></svg>
                   <span className="hidden sm:inline">Portfolio</span>
-                  <span className="font-tabular text-[11px] px-1.5 py-0.5 rounded-full bg-[#080B09]/80 text-[#E9CE73] border border-[#D4AF37]/35">{currentUser ? (portfolioData.summary?.count || 0) : '🔒'}</span>
+                  <span className="font-tabular text-[11px] text-[#D4AF37]/80">{currentUser ? (portfolioData.summary?.count || 0) : '🔒'}</span>
                 </button>
+
+                <span className="hidden sm:block h-4 w-px bg-emerald-900/70" aria-hidden="true" />
+
                 <div ref={accountRef} className="relative">
                   {currentUser ? (
                     <>
@@ -6975,10 +6991,10 @@ HTML_PAGE = """<!DOCTYPE html>
                             return next;
                           });
                         }}
-                        className="px-4 py-2.5 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-[#D4AF37]/45 text-sm font-semibold text-[#F3DC8B] transition-colors flex items-center gap-2 max-w-[205px]"
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#F3DC8B] hover:text-white transition-colors max-w-[170px]"
                         title={currentUser.username ? `@${currentUser.username} (${currentUser.email})` : currentUser.email}
                       >
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                         <span className="truncate hidden sm:inline">{currentUser.username ? `@${currentUser.username}` : currentUser.email}</span>
                         <span className="sm:hidden">Account</span>
                       </button>
@@ -7069,31 +7085,33 @@ HTML_PAGE = """<!DOCTYPE html>
                     <button
                       onClick={() => openAuthModal('login')}
                       disabled={authLoading}
-                      className="px-4 py-2.5 rounded-xl bg-[#0F1612] hover:bg-[#064E3B]/50 border border-[#D4AF37]/45 text-sm font-semibold text-[#F3DC8B] transition-colors whitespace-nowrap disabled:opacity-60"
+                      className="text-xs font-semibold text-[#F3DC8B] hover:text-white transition-colors whitespace-nowrap disabled:opacity-60"
                     >
                       Sign In
                     </button>
                   )}
                 </div>
                 <div ref={menuRef} className="relative">
-                  <button onClick={() => setMenuOpen((o) => !o)} className="p-2.5 rounded-xl bg-[#0F1612] hover:bg-[#131D17] border border-emerald-900/70 hover:border-[#D4AF37]/50 text-emerald-100/80 hover:text-[#D4AF37] transition-colors" title="Whitepaper &amp; Legal" aria-label="Open menu">
-                    <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.9"><path strokeLinecap="round" strokeLinejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" /></svg>
+                  <button onClick={() => setMenuOpen((o) => !o)} className="p-1.5 text-emerald-100/70 hover:text-[#D4AF37] transition-colors" title="Navigation &amp; Legal" aria-label="Open menu">
+                    <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.9"><path strokeLinecap="round" strokeLinejoin="round" d="M4 7h16M4 12h16M4 17h16" /></svg>
                   </button>
                   {menuOpen && (
                     <div className="anim-fade absolute right-0 mt-2 w-64 bg-[#0F1612] text-[#E7EFEA] rounded-xl shadow-2xl border border-[#D4AF37]/35 py-1.5 z-50 text-xs">
-                      <div className="md:hidden px-3 py-2 border-b border-emerald-900/50 flex gap-1.5">
-                        <button onClick={() => setPolicyMode('STRICT')} className={`flex-1 py-1.5 rounded-lg font-semibold ${policyMode === 'STRICT' ? 'bg-[#D4AF37] text-[#080B09]' : 'bg-[#080B09] text-emerald-100/70'}`}>Strict</button>
-                        <button onClick={() => setPolicyMode('STANDARD')} className={`flex-1 py-1.5 rounded-lg font-semibold ${policyMode === 'STANDARD' ? 'bg-[#D4AF37] text-[#080B09]' : 'bg-[#080B09] text-emerald-100/70'}`}>Standard</button>
+                      <div className="md:hidden px-3 py-2 border-b border-emerald-900/50 flex gap-4">
+                        <button onClick={() => setPolicyMode('STRICT')} className={`pb-1 border-b-2 font-semibold ${policyMode === 'STRICT' ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-emerald-100/60'}`}>Strict</button>
+                        <button onClick={() => setPolicyMode('STANDARD')} className={`pb-1 border-b-2 font-semibold ${policyMode === 'STANDARD' ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-emerald-100/60'}`}>Standard</button>
                       </div>
                       <button onClick={() => { setMenuOpen(false); setActiveView('landing'); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100 flex items-center gap-2.5"><span>✦</span> Welcome &amp; Overview Page</button>
                       <button onClick={() => { setMenuOpen(false); enterDashboard(); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100 flex items-center gap-2.5"><span>⊞</span> Screener Dashboard</button>
                       <button onClick={startOnboarding} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-200 flex items-center gap-2.5 border-b border-emerald-900/50 pb-2.5 mb-1"><span>🧭</span> 30-Second Setup Guide</button>
                       <button onClick={() => { setMenuOpen(false); setWhitepaperOpen(true); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 font-medium text-[#E9CE73] flex items-center gap-2.5"><span>◆</span> Full Screening Whitepaper (v2.0)</button>
+                      <button onClick={() => { setMenuOpen(false); openLegalPage('privacy'); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100/80 flex items-center gap-2.5"><span>§</span> Privacy Policy</button>
+                      <button onClick={() => { setMenuOpen(false); openLegalPage('terms'); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100/80 flex items-center gap-2.5"><span>§</span> Terms of Service</button>
                       <button onClick={() => { setMenuOpen(false); reopenDisclaimer(); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100/80 flex items-center gap-2.5"><span>⚖</span> Legal &amp; Shariah Disclaimer</button>
                     </div>
                   )}
                 </div>
-              </div>
+              </nav>
             </div>
           </header>
 
