@@ -5855,12 +5855,15 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function parseAuditmalUrl() {
+      const pathname = (window.location.pathname || '').replace(/\/+$/, '') || '/';
       const pathMatch = (window.location.pathname || '').match(/^\/stock\/([A-Za-z0-9.\-^=%]{1,24})\/?$/);
       const params = new URLSearchParams(window.location.search || '');
       const rawTicker = (pathMatch ? decodeURIComponent(pathMatch[1]) : (params.get('ticker') || '')).trim().toUpperCase();
       const rawMode = (params.get('mode') || '').trim().toUpperCase();
+      const legalPage = pathname === '/privacy' ? 'privacy' : (pathname === '/terms' ? 'terms' : null);
       return {
         ticker: rawTicker || null,
+        legalPage,
         mode: rawMode === 'STANDARD' ? 'STANDARD' : rawMode === 'STRICT' ? 'STRICT' : null,
       };
     }
@@ -5908,6 +5911,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const [pfBusy, setPfBusy] = useState(false);
       const [pfError, setPfError] = useState(null);
       const [activeView, setActiveView] = useState(() => {
+        if (initialUrl.legalPage) return initialUrl.legalPage;
         if (initialUrl.ticker) return 'detail';
         try {
           return localStorage.getItem('auditmal_onboarded_v1') === 'true' ? 'home' : 'landing';
@@ -6269,23 +6273,39 @@ HTML_PAGE = """<!DOCTYPE html>
       const syncUrl = useCallback((view, ticker, mode, replace = false) => {
         try {
           const modeQuery = mode === 'STANDARD' ? '?mode=STANDARD' : '';
-          const nextUrl = (view === 'detail' && ticker)
-            ? `/stock/${encodeURIComponent(ticker)}${modeQuery}`
-            : `/${modeQuery}`;
+          const nextUrl = view === 'privacy'
+            ? '/privacy'
+            : view === 'terms'
+              ? '/terms'
+              : (view === 'detail' && ticker)
+                ? `/stock/${encodeURIComponent(ticker)}${modeQuery}`
+                : `/${modeQuery}`;
           const curUrl = `${window.location.pathname}${window.location.search}`;
           if (curUrl !== nextUrl) {
             if (replace) window.history.replaceState({ view, ticker, mode }, '', nextUrl);
             else window.history.pushState({ view, ticker, mode }, '', nextUrl);
           }
-          document.title = (view === 'detail' && ticker)
-            ? `${ticker} — AuditMAL Shariah & Ethical Screener`
-            : 'AuditMAL — Private-Wealth Shariah & Ethical Equity Screener';
+          document.title = view === 'privacy'
+            ? 'Privacy Policy — AuditMAL'
+            : view === 'terms'
+              ? 'Terms of Service — AuditMAL'
+              : (view === 'detail' && ticker)
+                ? `${ticker} — AuditMAL Shariah & Ethical Screener`
+                : 'AuditMAL — Private-Wealth Shariah & Ethical Equity Screener';
         } catch (_) {}
       }, []);
 
       const goHome = useCallback(() => {
         setActiveView('home');
         syncUrl('home', null, policyMode, false);
+      }, [policyMode, syncUrl]);
+
+      const openLegalPage = useCallback((page, e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        const target = page === 'terms' ? 'terms' : 'privacy';
+        setActiveView(target);
+        syncUrl(target, null, policyMode, false);
+        try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (_) {}
       }, [policyMode, syncUrl]);
 
       const handleCopyShareLink = useCallback(() => {
@@ -6382,7 +6402,10 @@ HTML_PAGE = """<!DOCTYPE html>
         const onPopState = () => {
           const next = parseAuditmalUrl();
           if (next.mode) setPolicyMode(next.mode);
-          if (next.ticker) {
+          if (next.legalPage) {
+            setActiveView(next.legalPage);
+            document.title = next.legalPage === 'terms' ? 'Terms of Service — AuditMAL' : 'Privacy Policy — AuditMAL';
+          } else if (next.ticker) {
             handleSelectTicker(next.ticker, false, true);
           } else {
             setActiveView('home');
@@ -7585,6 +7608,113 @@ HTML_PAGE = """<!DOCTYPE html>
                   handleSelectTicker(sym);
                 }}
               />
+            ) : (activeView === 'privacy' || activeView === 'terms') ? (
+              <div className="max-w-4xl mx-auto py-4 sm:py-6 space-y-6 anim-fade">
+                <div className="flex flex-wrap items-center justify-between gap-4 border-b border-emerald-900/60 pb-4">
+                  <a
+                    href="/"
+                    onClick={(e) => { e.preventDefault(); goHome(); }}
+                    className="inline-flex items-center gap-1.5 text-sm text-[#E9CE73] hover:text-[#F7E7A9] hover:underline underline-offset-4 transition-colors"
+                  >
+                    <UiIcon name="arrow-left" className="w-4 h-4" />
+                    <span>Back to AuditMAL</span>
+                  </a>
+                  <nav className="flex items-center gap-6 text-sm" aria-label="Legal documents">
+                    <a
+                      href="/privacy"
+                      onClick={(e) => openLegalPage('privacy', e)}
+                      className={`pb-1.5 border-b-2 transition-colors ${activeView === 'privacy' ? 'border-[#D4AF37] text-[#F7F2E2] font-semibold' : 'border-transparent text-emerald-100/65 hover:text-[#F3DC8B]'}`}
+                    >
+                      Privacy Policy
+                    </a>
+                    <a
+                      href="/terms"
+                      onClick={(e) => openLegalPage('terms', e)}
+                      className={`pb-1.5 border-b-2 transition-colors ${activeView === 'terms' ? 'border-[#D4AF37] text-[#F7F2E2] font-semibold' : 'border-transparent text-emerald-100/65 hover:text-[#F3DC8B]'}`}
+                    >
+                      Terms of Service
+                    </a>
+                  </nav>
+                </div>
+
+                {activeView === 'privacy' ? (
+                  <article className="obsidian-card rounded-2xl p-6 sm:p-10 space-y-6 text-sm text-emerald-50/85 leading-relaxed">
+                    <header className="space-y-2 border-b border-emerald-900/60 pb-5">
+                      <div className="text-xs font-tabular uppercase tracking-[0.2em] text-[#D4AF37]">AuditMAL Legal</div>
+                      <h1 className="font-luxury text-3xl sm:text-4xl font-bold text-[#F7F2E2]">Privacy Policy</h1>
+                      <p className="text-xs font-tabular text-emerald-200/65">Effective Date: December 2026 • Beta Release</p>
+                    </header>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">1. What We Collect</h2>
+                      <p>AuditMAL collects only the minimum data required to operate your account and portfolio screening tools:</p>
+                      <ul className="list-disc pl-5 space-y-1.5 text-emerald-100/80">
+                        <li><strong className="text-white">Account Information:</strong> Your email address, chosen username, and a cryptographically salted &amp; peppered Argon2id password hash (we never store plaintext passwords).</li>
+                        <li><strong className="text-white">Portfolio &amp; Screening Data:</strong> Holdings, share counts, average costs, dividend amounts for Tathir purification, and any beta feedback reports you choose to submit.</li>
+                        <li><strong className="text-white">Session &amp; Abuse Protection:</strong> Strictly necessary HttpOnly session cookies, CSRF tokens, failed-login lockout counters, and daily rate-limit counters for Ask AuditMAL.</li>
+                      </ul>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">2. What We Do Not Collect</h2>
+                      <p>We do not sell your personal data, run third-party advertising networks, embed cross-site behavioral trackers, or request your brokerage login credentials.</p>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">3. Infrastructure &amp; Third-Party Services</h2>
+                      <p>Account and portfolio records are stored in an encrypted PostgreSQL database (Neon) hosted with our web application on Render. Public market, filing, and regulatory lookups use SEC EDGAR, Alpaca, Finnhub, Yahoo Finance, USAspending, and OpenFEC. When you submit a question to Ask AuditMAL, only the selected ticker context and your question (never your personal identity or portfolio) are sent to our AI provider (Google Gemini).</p>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">4. Security</h2>
+                      <p>We protect accounts using Argon2id password hashing with a server-side pepper, HttpOnly/SameSite cookies, CSRF verification, brute-force login lockouts, and per-user portfolio isolation.</p>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">5. Data Retention &amp; Deletion</h2>
+                      <p>You may remove portfolio holdings at any time from your Portfolio Vault. To request full account deletion or data export, email <a href="mailto:contact@auditmal.org" className="text-[#E9CE73] hover:underline underline-offset-4">contact@auditmal.org</a> from your registered email address.</p>
+                    </section>
+                  </article>
+                ) : (
+                  <article className="obsidian-card rounded-2xl p-6 sm:p-10 space-y-6 text-sm text-emerald-50/85 leading-relaxed">
+                    <header className="space-y-2 border-b border-emerald-900/60 pb-5">
+                      <div className="text-xs font-tabular uppercase tracking-[0.2em] text-[#D4AF37]">AuditMAL Legal</div>
+                      <h1 className="font-luxury text-3xl sm:text-4xl font-bold text-[#F7F2E2]">Terms of Service</h1>
+                      <p className="text-xs font-tabular text-emerald-200/65">Effective Date: December 2026 • Beta Release</p>
+                    </header>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">1. Informational &amp; Research Use Only</h2>
+                      <p>AuditMAL is an algorithmic Shariah and ethical equity screening tool grounded in AAOIFI Standards 20, 21, 57, and 59 and AuditMAL Whitepaper v2.0. Nothing on AuditMAL constitutes financial advice, investment recommendations, tax/legal advice, or a formal religious fatwa. Always verify material holdings with a qualified Islamic scholar and a licensed financial advisor before making investment decisions.</p>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">2. Beta Service &amp; Data Accuracy</h2>
+                      <p>AuditMAL is provided in beta on an &ldquo;as is&rdquo; and &ldquo;as available&rdquo; basis. Financial statements, market prices, commodity benchmarks, defense contract records, and political contribution feeds are aggregated from third-party public and commercial sources that may contain delays, revisions, or omissions. AuditMAL makes no warranty of completeness or uninterrupted availability.</p>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">3. Accounts &amp; Acceptable Use</h2>
+                      <p>You are responsible for maintaining the confidentiality of your account credentials. You agree not to scrape, overload, reverse-engineer, bypass rate limits, or use AuditMAL for unlawful purposes. We may suspend accounts that abuse platform infrastructure.</p>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">4. Intellectual Property</h2>
+                      <p>The AuditMAL name, interface, methodology documentation, and scoring implementation are owned by AuditMAL. Public SEC EDGAR filings, government datasets, and linked news articles remain the property of their respective publishers.</p>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">5. Limitation of Liability</h2>
+                      <p>To the maximum extent permitted by law, AuditMAL and its contributors are not liable for any trading losses, missed opportunities, purification calculation discrepancies, or indirect damages arising from your use of the platform.</p>
+                    </section>
+
+                    <section className="space-y-2">
+                      <h2 className="font-luxury text-xl font-bold text-[#F3DC8B]">6. Contact</h2>
+                      <p>Questions about these Terms or the screening methodology can be directed to <a href="mailto:contact@auditmal.org" className="text-[#E9CE73] hover:underline underline-offset-4">contact@auditmal.org</a>.</p>
+                    </section>
+                  </article>
+                )}
+              </div>
             ) : activeView === 'home' ? (
               <div className="space-y-6 anim-fade">
                 <section className="obsidian-card-gold tile-hover rounded-3xl p-6 sm:p-8 relative z-30">
@@ -8448,7 +8578,13 @@ HTML_PAGE = """<!DOCTYPE html>
           <footer className="relative z-10 bg-[#0A100D]/90 border-t border-[#D4AF37]/20 px-4 sm:px-6 py-4 text-xs text-emerald-100/55">
             <div className="w-full max-w-[2000px] mx-auto px-0 lg:px-2 flex flex-col sm:flex-row justify-between items-center gap-2">
               <span>AuditMAL — Strictly for informational, educational, and religious screening research; not financial advice.</span>
-              <button onClick={reopenDisclaimer} className="text-[#E9CE73] font-semibold hover:underline">Legal &amp; Shariah Disclaimer</button>
+              <div className="flex flex-wrap items-center gap-4">
+                <a href="/privacy" onClick={(e) => openLegalPage('privacy', e)} className="text-emerald-100/75 hover:text-[#E9CE73] hover:underline underline-offset-4 transition-colors">Privacy Policy</a>
+                <span className="text-emerald-800" aria-hidden="true">•</span>
+                <a href="/terms" onClick={(e) => openLegalPage('terms', e)} className="text-emerald-100/75 hover:text-[#E9CE73] hover:underline underline-offset-4 transition-colors">Terms of Service</a>
+                <span className="text-emerald-800" aria-hidden="true">•</span>
+                <a href="#disclaimer" onClick={(e) => { e.preventDefault(); reopenDisclaimer(); }} className="text-[#E9CE73] font-semibold hover:underline underline-offset-4 transition-colors">Legal &amp; Shariah Disclaimer</a>
+              </div>
             </div>
           </footer>
         </div>
@@ -9092,6 +9228,8 @@ async def serve_favicon():
 
 @app.get("/", response_class=HTMLResponse)
 @app.get("/stock/{ticker}", response_class=HTMLResponse)
+@app.get("/privacy", response_class=HTMLResponse)
+@app.get("/terms", response_class=HTMLResponse)
 async def serve_app(ticker: Optional[str] = None):
     return HTML_PAGE
 

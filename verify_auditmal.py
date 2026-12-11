@@ -308,6 +308,17 @@ def main() -> int:
             and abs(gold_spot["nisab_usd"] - 7378.60) < 1.0,
             f"gold_spot={gold_spot}",
         )
+
+        # 7. Privacy Policy & Terms of Service pages
+        r_priv = client.get("/privacy")
+        check("GET /privacy returns 200 HTML", r_priv.status_code == 200 and "Privacy Policy" in r_priv.text, f"status={r_priv.status_code}")
+        r_tos = client.get("/terms")
+        check("GET /terms returns 200 HTML", r_tos.status_code == 200 and "Terms of Service" in r_tos.text, f"status={r_tos.status_code}")
+        check(
+            "Footer uses text links for Privacy Policy & Terms of Service",
+            'href="/privacy"' in html and 'href="/terms"' in html and "openLegalPage" in html,
+            "missing /privacy or /terms text links",
+        )
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)
