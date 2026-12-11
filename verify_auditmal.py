@@ -352,6 +352,42 @@ def main() -> int:
             auditmal_server.get_cached_review("_TEST_REV_FALLBACK") is None,
             "fallback review should not be returned as cached",
         )
+
+        # 9. Chart Zoom Bounds, Layout Overflow & Visual Restraint Regression Tests
+        html = r_gz.text
+        check(
+            "TradingView chart locks left/right edges, resize range, and minBarSpacing",
+            all(k in html for k in (
+                "fixLeftEdge: true",
+                "fixRightEdge: true",
+                "lockVisibleTimeRangeOnResize: true",
+                "minBarSpacing: 1.5",
+                "rightOffset: 0",
+                "autoScale: true",
+                "vertTouchDrag: false",
+            )),
+            "missing one or more TradingView zoom-away lock options",
+        )
+        check(
+            "TradingView chart includes Reset zoom action and resets hover on ticker/timeframe change",
+            'title="Reset chart zoom"' in html and "setHoveredBar(null);" in html and "setSvgHoverIdx(null);" in html,
+            "missing chart reset button or hover reset effect",
+        )
+        check(
+            "Compliance Ledger header and ThresholdBar cap prevent awkward wrapping",
+            'text-lg font-bold text-[#F7F2E2] whitespace-nowrap">Compliance Ledger</h3>' in html
+            and 'title="Flag a ratio, receipt, or verdict issue">⚑ Flag</button>' in html
+            and 'text-[#D4AF37]/80 whitespace-nowrap' in html
+            and 'whitespace-nowrap' in html,
+            "missing nowrap guards on Compliance Ledger header or ThresholdBar",
+        )
+        check(
+            "Detail view uses restrained obsidian surfaces and underline timeframe tabs",
+            "0 0 46px rgba(16, 185, 129" not in html
+            and "bg-gradient-to-r from-[#F3DC8B] to-[#D4AF37]" not in html
+            and "border-b-2 font-tabular text-xs font-semibold" in html,
+            "excessive neon glow or gradient pill timeframe buttons still present",
+        )
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)
