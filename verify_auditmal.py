@@ -462,6 +462,76 @@ def main() -> int:
             and "activeEval.t3Failed ? 'FAIL' :" in html,
             "missing frontend Ethics score integration or Tier 3 badge parity",
         )
+
+        # 11. Contested Dual-Use Weapons-Chip Debate (TXN / ADI / MCHP -> Null Ethics Score)
+        txn_stock = {
+            "ticker": "TXN",
+            "company_name": "Texas Instruments Incorporated",
+            "sector": "Technology",
+            "industry": "Semiconductors",
+            "total_revenue": 15_640_000_000,
+            "interest_income": 320_000_000,
+            "market_cap_36m": 165_000_000_000,
+            "total_debt": 13_000_000_000,
+            "total_assets": 50_000_000_000,
+            "cash_and_marketable": 7_500_000_000,
+            "dod_ratio_pct": 0.0,
+            "sipri_match": False,
+            "kinetic_dod_usd": 0.0,
+            "pac_disbursements_4yr_usd": 0.0,
+            "lda_flag": False,
+            "geopolitical_flag": None,
+            "ethics_borderline_reason": auditmal_server.ETHICS_BORDERLINE_ADVISORIES["TXN"],
+        }
+        txn_snap = auditmal_server._evaluate_holding_snapshot(txn_stock, policy_mode="STRICT")
+        txn_ctx = auditmal_server._build_ai_stock_context(txn_stock, "TXN", policy_mode="STRICT")
+        check(
+            "TXN snapshot & AI context set Ethics score to None and status to DOUBTFUL_AUDIT_REQUIRED",
+            txn_snap["status"] == "DOUBTFUL_AUDIT_REQUIRED"
+            and txn_ctx["ethics_score_out_of_30"] is None
+            and txn_ctx["total_score"] is None,
+            f"snap={txn_snap}, ctx_eth={txn_ctx.get('ethics_score_out_of_30')}, ctx_tot={txn_ctx.get('total_score')}",
+        )
+        req_txn = auditmal_server.ReviewRequest(
+            ticker="TXN",
+            company_name="Texas Instruments Incorporated",
+            sector="Technology",
+            industry="Semiconductors",
+            policy_mode="STRICT",
+            overall_status="DOUBTFUL_AUDIT_REQUIRED",
+            impure_revenue_pct=2.05,
+            debt_ratio_pct=7.88,
+            cash_ratio_pct=4.55,
+            dod_ratio_pct=0.0,
+            ethics_borderline_reason=auditmal_server.ETHICS_BORDERLINE_ADVISORIES["TXN"],
+        )
+        txn_det = auditmal_server._deterministic_review_dict(req_txn, provider="AUDITMAL ENGINE")
+        txn_ai = auditmal_server._parse_ai_review_payload(
+            {
+                "summaryText": "Texas Instruments produces general-purpose commercial analog chips subject to gray-market weapons diversion inquiries.",
+                "ethicsScore": 28.0,
+                "defenseScore": 14.0,
+                "pacGeoScore": 14.0,
+                "tier3Status": "PASS",
+                "ethicsHardGate": False,
+                "aiGeopoliticalFlag": None,
+            },
+            req_txn,
+            "GEMINI",
+        )
+        check(
+            "TXN deterministic & AI reviews both return ethicsScore=None and tier3Status=DOUBTFUL",
+            txn_det["ethicsScore"] is None
+            and txn_det["tier3Status"] == "DOUBTFUL"
+            and bool(txn_ai and txn_ai["ethicsScore"] is None and txn_ai["tier3Status"] == "DOUBTFUL"),
+            f"det={txn_det.get('ethicsScore')}/{txn_det.get('tier3Status')}, ai={txn_ai}",
+        )
+        check(
+            "Frontend Ethics tile renders N/A (not 0.0) when t3Score is null",
+            "{activeEval.t3Score != null ? Number(activeEval.t3Score).toFixed(1) : 'N/A'}" in html
+            and "ethicsBorderlineReason" in html,
+            "missing N/A rendering for null t3Score in frontend",
+        )
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -836,8 +836,17 @@ GEOPOLITICAL_EXCLUSIONS: Dict[str, Dict[str, str]] = {
 # General-purpose commercial chips diverted via gray markets or used in general commercial/lab compute
 # are disclosed transparently as advisories rather than hard-gated as kinetic weapons makers.
 COMMERCIAL_SILICON_ADVISORIES: Dict[str, str] = {
-    "TXN": "General-purpose commercial analog chips subject to U.S. Senate PSI gray-market diversion inquiries (no dedicated kinetic weapons override; disclosed transparently).",
     "AMD": "General-purpose commercial CPUs/GPUs deployed in U.S. DOE/NNSA supercomputing and subject to gray-market diversion reports (under <1.00% DoD cap; disclosed transparently).",
+}
+
+# Contested Dual-Use Commercial Silicon (Weapons-Chip Diversion Debate):
+# Commercial analog/microcontroller makers cited in U.S. Senate PSI gray-market weapons-chip
+# diversion inquiries are neither dedicated kinetic weapons makers (0/30) nor an uncontested 30/30
+# pass — their Tier 3 Ethics score is set to null (N/A / manual review).
+ETHICS_BORDERLINE_ADVISORIES: Dict[str, str] = {
+    "TXN": "Commercial analog chips cited in U.S. Senate PSI gray-market weapons-chip diversion inquiries (no dedicated kinetic weapons contracts; Ethics score N/A pending manual review).",
+    "ADI": "Commercial analog and signal-processing chips cited in U.S. Senate PSI gray-market weapons-chip diversion inquiries (Ethics score N/A pending manual review).",
+    "MCHP": "Commercial microcontrollers cited in U.S. Senate PSI gray-market weapons-chip diversion inquiries (Ethics score N/A pending manual review).",
 }
 
 SUBSIDIARY_PARENT_HINTS = {
@@ -1102,7 +1111,9 @@ def _detect_prohibited_services(
         add_item("Excessive DoD Military Contracting", "HARD_FAIL", "Tier 3", "Rule 3.1b", f"Dual-use Department of Defense obligations are {dod_ratio:.2f}% of revenue (exceeds 1.00% cap).")
     elif dod_ratio > 0.0:
         add_item("Dual-Use DoD Contracting (Under Cap)", "TATHIR_REQUIRED", "Tier 3", "Rule 3.1b", f"Holds {dod_ratio:.2f}% dual-use DoD revenue (under 1.00% cap; included in Tathir purification).")
-    if sym in COMMERCIAL_SILICON_ADVISORIES:
+    if sym in ETHICS_BORDERLINE_ADVISORIES:
+        add_item("Dual-Use Commercial Weapons-Chip Debate", "BORDERLINE", "Tier 3", "Rule 3.1a / Dual-Use Silicon", ETHICS_BORDERLINE_ADVISORIES[sym])
+    elif sym in COMMERCIAL_SILICON_ADVISORIES:
         add_item("General-Purpose Commercial Silicon Advisory", "TATHIR_REQUIRED", "Tier 3", "Rule 3.1a / Commercial Silicon", COMMERCIAL_SILICON_ADVISORIES[sym])
     if (tier3_data.get("pac_disbursements_4yr_usd") or 0.0) > 0 or tier3_data.get("lda_flag"):
         matched = tier3_data.get("pac_matched_entity") or tier3_data.get("lda_matched_entity") or "Tracked Excluded Entity"
@@ -1866,6 +1877,7 @@ async def run_tier3_screen(sym: str, company_name: str, total_revenue: Optional[
         "lda_matched_entity": lda_res["matched_entity"],
         "lda_api_checked": lda_res["checked"],
         "geopolitical_flag": geo_flag,
+        "ethics_borderline_reason": ETHICS_BORDERLINE_ADVISORIES.get(sym),
     }
 
 
@@ -3233,6 +3245,7 @@ async def _audit_stock_impl(sym: str, refresh: bool, skip_chart: bool):
             "lda_matched_entity": tier3_data["lda_matched_entity"],
             "lda_api_checked": tier3_data["lda_api_checked"],
             "geopolitical_flag": tier3_data["geopolitical_flag"],
+            "ethics_borderline_reason": tier3_data.get("ethics_borderline_reason"),
             "etf_holdings": holdings,
             "quarter": _current_quarter_key(),
         }
@@ -3247,6 +3260,9 @@ async def _audit_stock_impl(sym: str, refresh: bool, skip_chart: bool):
     mkt_cap_pit = quote_data.get("market_cap_pit") or tb_row.get("market_cap") or (shares_fallback * quote_data["price"] if shares_fallback and quote_data.get("price") else None)
     avg_px_36 = quote_data.get("avg_price_36m") or quote_data.get("price")
     mkt_cap_36m = quote_data.get("market_cap_36m") or (shares_fallback * avg_px_36 if shares_fallback and avg_px_36 else mkt_cap_pit)
+
+    if not audit_data.get("ethics_borderline_reason") and sym in ETHICS_BORDERLINE_ADVISORIES:
+        audit_data["ethics_borderline_reason"] = ETHICS_BORDERLINE_ADVISORIES[sym]
 
     return {
         **audit_data,
@@ -3288,6 +3304,7 @@ class ReviewRequest(BaseModel):
     lda_flag: bool = False
     lda_api_checked: bool = False
     geopolitical_reason: Optional[str] = None
+    ethics_borderline_reason: Optional[str] = None
     hard_gate_reasons: List[str] = []
 
 
@@ -3346,28 +3363,35 @@ def _deterministic_review_dict(req: ReviewRequest, provider: str = "DETERMINISTI
         or req.lda_flag
         or ai_geo_flag
     )
+    t3_borderline_flag = None if hard_fail_t3 else (req.ethics_borderline_reason or ETHICS_BORDERLINE_ADVISORIES.get(req.ticker.upper()))
     if hard_fail_t3:
         defense_score = 0.0
         pac_geo_score = 0.0
         ethics_score = 0.0
         t3_status = "FAIL"
+    elif t3_borderline_flag:
+        defense_score = None
+        pac_geo_score = None
+        ethics_score = None
+        t3_status = "DOUBTFUL"
     else:
         defense_score = round(max(0.0, 15.0 - req.dod_ratio_pct * 15.0), 1)
         pac_geo_score = 15.0
         ethics_score = round(defense_score + pac_geo_score, 1)
         t3_status = "PASS"
 
-    if (req.overall_status == "DOUBTFUL_AUDIT_REQUIRED" or t1_borderline_flag) and not t1_qual_flag and not hard_fail_t3:
+    if (req.overall_status == "DOUBTFUL_AUDIT_REQUIRED" or t1_borderline_flag or t3_borderline_flag) and not t1_qual_flag and not hard_fail_t3:
+        borderline_msg = t1_borderline_flag or t3_borderline_flag
         summary_msg = (
-            f"{req.company_name} ({req.ticker}) is flagged for borderline manual review: {t1_borderline_flag.rstrip('.')}."
-            if t1_borderline_flag
+            f"{req.company_name} ({req.ticker}) is flagged for manual review: {borderline_msg.rstrip('.')}."
+            if borderline_msg
             else f"{req.company_name} ({req.ticker}) cannot be fully scored right now because some of its required balance-sheet or revenue figures are missing from the latest filings, so it is flagged for manual review."
         )
         return {
             "summaryText": summary_msg,
-            "tier1Verdict": t1_borderline_flag or "Pending XBRL verification",
+            "tier1Verdict": t1_borderline_flag or (f"{req.impure_revenue_pct:.2f}% impure" if req.impure_revenue_pct is not None else "Pending XBRL verification"),
             "tier2Verdict": "Missing balance-sheet fields" if req.debt_ratio_pct is None else f"{req.debt_ratio_pct:.2f}% debt | {req.cash_ratio_pct:.2f}% cash",
-            "tier3Verdict": f"DoD {req.dod_ratio_pct:.2f}% | Geo: {'Flagged' if ai_geo_flag else 'Clear'}",
+            "tier3Verdict": t3_borderline_flag or f"DoD {req.dod_ratio_pct:.2f}% | Geo: {'Flagged' if ai_geo_flag else 'Clear'}",
             "ethicsScore": ethics_score,
             "defenseScore": defense_score,
             "pacGeoScore": pac_geo_score,
@@ -3376,6 +3400,7 @@ def _deterministic_review_dict(req: ReviewRequest, provider: str = "DETERMINISTI
             "aiGeopoliticalFlag": ai_geo_flag,
             "tier1QualitativeFlag": t1_qual_flag,
             "tier1BorderlineFlag": t1_borderline_flag,
+            "tier3BorderlineFlag": t3_borderline_flag,
             "provider": provider,
             "cached": False,
         }
@@ -3444,12 +3469,18 @@ def _parse_ai_review_payload(parsed: Dict[str, Any], req: ReviewRequest, provide
     final_t1_flag = det["tier1QualitativeFlag"] or t1_qual_clean
     final_t1_borderline = None if final_t1_flag else (det.get("tier1BorderlineFlag") or t1_border_clean)
     hard_gate = bool(det["ethicsHardGate"] or parsed.get("ethicsHardGate") or final_geo_flag)
+    final_t3_borderline = None if hard_gate else det.get("tier3BorderlineFlag")
 
     if hard_gate:
         defense_score = 0.0
         pac_geo_score = 0.0
         ethics_score = 0.0
         t3_status = "FAIL"
+    elif final_t3_borderline:
+        defense_score = None
+        pac_geo_score = None
+        ethics_score = None
+        t3_status = "DOUBTFUL"
     else:
         raw_def = _safe_float(parsed.get("defenseScore"))
         raw_pac = _safe_float(parsed.get("pacGeoScore"))
@@ -3474,6 +3505,7 @@ def _parse_ai_review_payload(parsed: Dict[str, Any], req: ReviewRequest, provide
         "aiGeopoliticalFlag": final_geo_flag,
         "tier1QualitativeFlag": final_t1_flag,
         "tier1BorderlineFlag": final_t1_borderline,
+        "tier3BorderlineFlag": final_t3_borderline,
         "provider": provider_label,
         "cached": False,
     }
@@ -3529,11 +3561,14 @@ def _build_ai_stock_context(auth_stock: Dict[str, Any], sym: str, policy_mode: s
     overall_status = snap.get("status")
     t1_score = round(15.0 + max(0.0, 20.0 * (1.0 - impure_pct / 5.0)), 1) if (impure_pct is not None and impure_pct < 5.0) else (0.0 if impure_pct is not None else None)
     t2_score = round(17.5 * (1.0 - debt_pct / 30.0) + 17.5 * (1.0 - cash_pct / 30.0), 1) if (debt_pct is not None and cash_pct is not None and debt_pct < 30.0 and cash_pct < 30.0) else (0.0 if (debt_pct is not None or cash_pct is not None) else None)
+    t3_borderline = stock.get("ethics_borderline_reason") or ETHICS_BORDERLINE_ADVISORIES.get(sym)
+    if t3_borderline and not (sipri_match or kinetic_dod > 0 or dod_ratio >= 1.0):
+        defense_status = f"MANUAL REVIEW (Ethics N/A) — {t3_borderline}"
     t3_failed = bool(sipri_match or kinetic_dod > 0 or dod_ratio >= 1.0 or pac_usd > 0 or lda_flag or (geo_summary and (policy_mode == "STRICT" or not geo_strict_only)))
-    t3_score = 0.0 if t3_failed else round(max(0.0, 30.0 - dod_ratio * 15.0 - (8.0 if (geo_summary and geo_strict_only and policy_mode == "STANDARD") else 0.0)), 1)
+    t3_score = 0.0 if t3_failed else (None if t3_borderline else round(max(0.0, 30.0 - dod_ratio * 15.0 - (8.0 if (geo_summary and geo_strict_only and policy_mode == "STANDARD") else 0.0)), 1))
     if overall_status == "NON_COMPLIANT":
         total_score = 0.0
-    elif overall_status in ("COMPLIANT", "COMPLIANT_WITH_PURIFICATION", "COMPLIANT_WITH_VOLATILITY_WARNING") and t1_score is not None and t2_score is not None:
+    elif overall_status in ("COMPLIANT", "COMPLIANT_WITH_PURIFICATION", "COMPLIANT_WITH_VOLATILITY_WARNING") and t1_score is not None and t2_score is not None and t3_score is not None:
         total_score = round(min(100.0, t1_score + t2_score + t3_score), 1)
     else:
         total_score = None
@@ -3946,11 +3981,13 @@ def _evaluate_holding_snapshot(stock: Dict[str, Any], policy_mode: str = "STRICT
         or (cash_pct is not None and cash_pct >= 30.0)
         or (policy_mode == "STRICT" and debt_to_assets_pct is not None and debt_to_assets_pct >= 33.0)
     )
+    t3_registry_borderline = any(s.get("tier") == "Tier 3" and s.get("severity") == "BORDERLINE" for s in prohibited_svcs)
     is_borderline_t1 = (media_flag is not None and media_flag.get("type") == "BORDERLINE") or t1_registry_borderline
+    is_borderline_t3 = bool(stock.get("ethics_borderline_reason") or ETHICS_BORDERLINE_ADVISORIES.get(str(stock.get("ticker") or "").upper())) or t3_registry_borderline
 
     if t1_fail or t2_fail or t3_fail:
         status = "NON_COMPLIANT"
-    elif is_borderline_t1 or impure_pct is None or debt_pct is None or cash_pct is None:
+    elif is_borderline_t1 or is_borderline_t3 or impure_pct is None or debt_pct is None or cash_pct is None:
         status = "DOUBTFUL_AUDIT_REQUIRED"
     elif impure_pct > 0:
         status = "COMPLIANT_WITH_PURIFICATION"
@@ -4442,10 +4479,13 @@ HTML_PAGE = """<!DOCTYPE html>
       if (t3.dodRatioPct >= 1.0) hardGateReasons.push(`Tier 3 Rule 3.1b: DoD obligations (${t3.dodRatioPct.toFixed(2)}%) >= 1.00% cap.`);
       if (t3.pacDisbursements4yrUsd > 0 || t3.ldaFlag) hardGateReasons.push('Tier 3 Rule 3.2: PAC/lobbying disbursements violate zero-tolerance rule.');
 
+      const ethicsBorderlineReason = t3.ethicsBorderlineReason || aiReview?.tier3BorderlineFlag || null;
       const detT3Score = policyMode === 'STRICT' ? t3.strictScore : t3.standardScore;
       const hasAiEthics = typeof aiReview?.ethicsScore === 'number' && Number.isFinite(aiReview.ethicsScore) && aiReview.ethicsScore > 0;
-      const effectiveT3 = hasAiEthics ? Math.min(detT3Score, aiReview.ethicsScore) : detT3Score;
-      const clampedT3 = Math.max(0, Math.min(30, Number(Number(effectiveT3 || 0).toFixed(1))));
+      const effectiveT3 = (ethicsBorderlineReason || detT3Score == null)
+        ? null
+        : (hasAiEthics ? Math.min(detT3Score, aiReview.ethicsScore) : detT3Score);
+      const clampedT3 = effectiveT3 == null ? null : Math.max(0, Math.min(30, Number(Number(effectiveT3).toFixed(1))));
       const t1Failed = Boolean(
         t1.prohibitedSectorFlag || !t1.corePermissible || aiReview?.tier1QualitativeFlag
         || t1.preferredShareFlag || PREFERRED_SHARE_REGEX.test(stock.ticker)
@@ -4476,14 +4516,15 @@ HTML_PAGE = """<!DOCTYPE html>
           hardGateReasons
         };
       }
-      const borderlineReason = t1.mediaBorderlineReason || aiReview?.tier1BorderlineFlag || null;
-      if (borderlineReason || t1.impureRevenueRatioPct === null || t2.debtRatio36mPct === null || t2.cashRatio36mPct === null) {
+      const t1BorderlineReason = t1.mediaBorderlineReason || aiReview?.tier1BorderlineFlag || null;
+      const borderlineReason = t1BorderlineReason || ethicsBorderlineReason || null;
+      if (borderlineReason || t1.impureRevenueRatioPct === null || t2.debtRatio36mPct === null || t2.cashRatio36mPct === null || clampedT3 === null) {
         return {
           overallStatus: 'DOUBTFUL_AUDIT_REQUIRED',
           totalScore: null,
-          t1Score: borderlineReason ? null : computedT1,
+          t1Score: t1BorderlineReason ? null : computedT1,
           t2Score: computedT2,
-          t3Score: computedT3,
+          t3Score: ethicsBorderlineReason ? null : computedT3,
           t1Failed: false, t2Failed: false, t3Failed: false,
           hardGateTriggered: false,
           borderlineTriggered: Boolean(borderlineReason),
@@ -4537,14 +4578,15 @@ HTML_PAGE = """<!DOCTYPE html>
       const kineticDodUsd = data.kinetic_dod_usd || 0.0;
       const pacUsd = data.pac_disbursements_4yr_usd || 0.0;
       const ldaFlag = Boolean(data.lda_flag);
+      const t3BorderlineItem = prohibitedServices.find((s) => s.tier === 'Tier 3' && s.severity === 'BORDERLINE');
+      const ethicsBorderlineReason = data.ethics_borderline_reason || (t3BorderlineItem ? `${t3BorderlineItem.tier} ${t3BorderlineItem.rule}: ${t3BorderlineItem.category} — ${t3BorderlineItem.detail}` : null);
       const geoTriggersStrict = Boolean(geoFlag);
-  const geoTriggersStandard = Boolean(geoFlag && (geoFlag.mode || 'ALL') !== 'STRICT');
-  const t3PassStrict = !geoTriggersStrict && !sipriMatch && kineticDodUsd === 0 && dodRatio < 1.0 && pacUsd === 0 && !ldaFlag;
-  const t3PassStandard = !geoTriggersStandard && !sipriMatch && kineticDodUsd === 0 && dodRatio < 1.0 && pacUsd === 0 && !ldaFlag;
-  const t3Pass = t3PassStrict;
-  const t3StrictScore = t3PassStrict ? Number(Math.max(0, 30.0 - dodRatio * 15.0).toFixed(1)) : 0.0;
-  const t3StandardScore = t3PassStandard ? Number(Math.max(0, 30.0 - dodRatio * 15.0 - (geoFlag && geoFlag.mode === 'STRICT' ? 8.0 : 0.0)).toFixed(1)) : 0.0;
-      const t3Score = t3Pass ? Number(Math.max(0, 30.0 - dodRatio * 15.0).toFixed(1)) : 0.0;
+      const geoTriggersStandard = Boolean(geoFlag && (geoFlag.mode || 'ALL') !== 'STRICT');
+      const t3PassStrict = !geoTriggersStrict && !sipriMatch && kineticDodUsd === 0 && dodRatio < 1.0 && pacUsd === 0 && !ldaFlag;
+      const t3PassStandard = !geoTriggersStandard && !sipriMatch && kineticDodUsd === 0 && dodRatio < 1.0 && pacUsd === 0 && !ldaFlag;
+      const t3Pass = t3PassStrict && !ethicsBorderlineReason;
+      const t3StrictScore = !t3PassStrict ? 0.0 : (ethicsBorderlineReason ? null : Number(Math.max(0, 30.0 - dodRatio * 15.0).toFixed(1)));
+      const t3StandardScore = !t3PassStandard ? 0.0 : (ethicsBorderlineReason ? null : Number(Math.max(0, 30.0 - dodRatio * 15.0 - (geoFlag && geoFlag.mode === 'STRICT' ? 8.0 : 0.0)).toFixed(1)));
 
       const etfHoldings = Array.isArray(data.etf_holdings?.holdings)
         ? data.etf_holdings.holdings.slice(0, 8).map((h) => ({
@@ -4598,15 +4640,16 @@ HTML_PAGE = """<!DOCTYPE html>
           xbrlCitation: (debtPct36 !== null || cashPct36 !== null) ? `Debt ${debtPct36 !== null ? `${debtPct36.toFixed(2)}%` : 'N/A'} (36M)${debtToAssetsPct !== null ? ` • ${debtToAssetsPct.toFixed(1)}% Assets` : ''} | Cash ${cashPct36 !== null ? `${cashPct36.toFixed(2)}%` : 'N/A'}` : 'Missing XBRL balance sheet'
         },
         tier3: {
-          strictStatus: t3PassStrict ? 'PASS' : 'FAIL',
-      standardStatus: t3PassStandard ? 'PASS' : 'FAIL',
-      strictScore: t3StrictScore,
-      standardScore: t3StandardScore,
+          strictStatus: !t3PassStrict ? 'FAIL' : (ethicsBorderlineReason ? 'DOUBTFUL' : 'PASS'),
+          standardStatus: !t3PassStandard ? 'FAIL' : (ethicsBorderlineReason ? 'DOUBTFUL' : 'PASS'),
+          strictScore: t3StrictScore,
+          standardScore: t3StandardScore,
+          ethicsBorderlineReason,
           dodRatioPct: dodRatio, dodAwardsUsd: dodUsd, sipriMatch, kineticDodUsd,
           pacDisbursements4yrUsd: pacUsd, pacMatchedEntity: data.pac_matched_entity,
           pacApiChecked: Boolean(data.pac_api_checked), ldaFlag, ldaApiChecked: Boolean(data.lda_api_checked),
           geopoliticalFlag: geoFlag,
-          subsidiaries: etfHoldings || [{ name: `${data.company_name || data.ticker} Operating Entity`, jurisdiction: 'SEC / USAspending / Geopolitical', status: t3Pass ? 'CLEAN' : 'FLAGGED', note: geoFlag ? geoFlag.summary : 'Screened via backend Tier 3 pipeline.' }]
+          subsidiaries: etfHoldings || [{ name: `${data.company_name || data.ticker} Operating Entity`, jurisdiction: 'SEC / USAspending / Geopolitical', status: t3Pass ? 'CLEAN' : (ethicsBorderlineReason ? 'REVIEW' : 'FLAGGED'), note: geoFlag ? geoFlag.summary : (ethicsBorderlineReason || 'Screened via backend Tier 3 pipeline.') }]
         },
         etfHoldings,
         sharesOutstanding: data.shares_outstanding || 1000000000
@@ -6782,6 +6825,7 @@ HTML_PAGE = """<!DOCTYPE html>
             lda_flag: activeStock.tier3.ldaFlag,
             lda_api_checked: activeStock.tier3.ldaApiChecked,
             geopolitical_reason: activeStock.tier3.geopoliticalFlag?.summary || null,
+            ethics_borderline_reason: activeStock.tier3.ethicsBorderlineReason || null,
             hard_gate_reasons: baseEval.hardGateReasons
           })
         }, 25000)
@@ -8043,11 +8087,11 @@ HTML_PAGE = """<!DOCTYPE html>
                               <span className="text-[10px] text-emerald-200/50">/35</span>
                             </div>
                           </div>
-                          <div className={`rounded-lg p-2.5 border flex flex-col items-center justify-between gap-1 ${activeEval.t3Failed ? 'bg-red-950/35 border-red-500/40' : 'bg-[#080D0A] border-[#D4AF37]/30'}`}>
-                            <UiIcon name="globe" className={`w-3.5 h-3.5 ${activeEval.t3Failed ? 'text-red-400' : 'text-[#D4AF37]'}`} />
+                          <div className={`rounded-lg p-2.5 border flex flex-col items-center justify-between gap-1 ${activeEval.t3Failed ? 'bg-red-950/35 border-red-500/40' : activeEval.t3Score == null ? 'bg-amber-950/25 border-amber-500/35' : 'bg-[#080D0A] border-[#D4AF37]/30'}`}>
+                            <UiIcon name="globe" className={`w-3.5 h-3.5 ${activeEval.t3Failed ? 'text-red-400' : activeEval.t3Score == null ? 'text-amber-300' : 'text-[#D4AF37]'}`} />
                             <span className="text-[11px] font-sans font-medium text-[#E9CE73]/90 leading-tight">Ethics</span>
                             <div className="leading-none">
-                              <strong className={`text-sm font-bold ${activeEval.t3Failed ? 'text-red-300' : 'text-[#F3DC8B]'}`}>{activeEval.t3Score != null ? Number(activeEval.t3Score).toFixed(1) : '0.0'}</strong>
+                              <strong className={`text-sm font-bold ${activeEval.t3Failed ? 'text-red-300' : activeEval.t3Score == null ? 'text-amber-200' : 'text-[#F3DC8B]'}`}>{activeEval.t3Score != null ? Number(activeEval.t3Score).toFixed(1) : 'N/A'}</strong>
                               <span className="text-[10px] text-[#E9CE73]/55">/30</span>
                             </div>
                           </div>
@@ -8363,7 +8407,7 @@ HTML_PAGE = """<!DOCTYPE html>
                         <button onClick={() => setExpandedTier(expandedTier === 3 ? null : 3)} className="w-full p-3.5 text-left space-y-3">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="globe" className="w-4 h-4 text-[#D4AF37]" />Ethics, Defense &amp; PAC</span>
-                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeEval.t3Failed ? 'bg-red-950/70 text-red-300' : (policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus) === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : 'bg-red-950/70 text-red-300'}`}>{activeEval.t3Failed ? 'FAIL' : (policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus)}</span>
+                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeEval.t3Failed ? 'bg-red-950/70 text-red-300' : (policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus) === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : (policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus) === 'DOUBTFUL' ? 'bg-amber-950/70 text-amber-300' : 'bg-red-950/70 text-red-300'}`}>{activeEval.t3Failed ? 'FAIL' : (policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus)}</span>
                           </div>
                           <ThresholdBar label="Dual-Use DoD Obligations" valuePct={activeStock.tier3.dodRatioPct} thresholdPct={1.0} maxScalePct={2.0} breached={Boolean(activeEval.t3Failed || (activeStock.tier3.geopoliticalFlag && (policyMode === 'STRICT' || (activeStock.tier3.geopoliticalFlag.mode || 'ALL') !== 'STRICT')) || activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0)} />
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[10px] font-tabular border-t border-emerald-950/80">
