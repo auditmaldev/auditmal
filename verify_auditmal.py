@@ -388,6 +388,80 @@ def main() -> int:
             and "border-b-2 font-tabular text-xs font-semibold" in html,
             "excessive neon glow or gradient pill timeframe buttons still present",
         )
+
+        # 10. Ethics Score Integration & Tier 3 Parity Regression Tests
+        req_pass = auditmal_server.ReviewRequest(
+            ticker="ASML",
+            company_name="ASML Holding NV",
+            sector="Semiconductors",
+            policy_mode="STRICT",
+            overall_status="COMPLIANT_WITH_PURIFICATION",
+            total_score=94.6,
+            impure_revenue_pct=0.68,
+            debt_ratio_pct=1.13,
+            cash_ratio_pct=3.43,
+            dod_ratio_pct=0.0,
+        )
+        parsed_qual = auditmal_server._parse_ai_review_payload(
+            {
+                "summaryText": "ASML passes core business, balance sheet, and ethics screening with minor supply chain review.",
+                "ethicsScore": 25.5,
+                "defenseScore": 14.0,
+                "pacGeoScore": 11.5,
+                "tier3Status": "PASS",
+                "ethicsHardGate": False,
+                "aiGeopoliticalFlag": None,
+            },
+            req_pass,
+            "GEMINI",
+        )
+        check(
+            "AI review preserves qualitative ethicsScore (25.5/30) on passing stock",
+            bool(parsed_qual and parsed_qual["ethicsScore"] == 25.5 and parsed_qual["tier3Status"] == "PASS"),
+            f"parsed_qual={parsed_qual}",
+        )
+        parsed_zero_guard = auditmal_server._parse_ai_review_payload(
+            {
+                "summaryText": "ASML passes core business, balance sheet, and ethics screening with no violations.",
+                "ethicsScore": 0,
+                "defenseScore": 15.0,
+                "pacGeoScore": 14.0,
+                "tier3Status": "PASS",
+                "ethicsHardGate": False,
+                "aiGeopoliticalFlag": None,
+            },
+            req_pass,
+            "GEMINI",
+        )
+        check(
+            "AI review guards against accidental 0.0 ethicsScore when no hard gate triggered",
+            bool(parsed_zero_guard and parsed_zero_guard["ethicsScore"] == 29.0 and parsed_zero_guard["tier3Status"] == "PASS"),
+            f"parsed_zero_guard={parsed_zero_guard}",
+        )
+        parsed_hard_gate = auditmal_server._parse_ai_review_payload(
+            {
+                "summaryText": "Flagged for conflict-zone surveillance complicity under Tier 3 Rule 3.1b.",
+                "ethicsScore": 18.0,
+                "defenseScore": 9.0,
+                "pacGeoScore": 9.0,
+                "tier3Status": "FAIL",
+                "ethicsHardGate": True,
+                "aiGeopoliticalFlag": "Conflict-zone surveillance complicity",
+            },
+            req_pass,
+            "GEMINI",
+        )
+        check(
+            "AI review forces ethicsScore=0.0 and FAIL on ethics hard gate",
+            bool(parsed_hard_gate and parsed_hard_gate["ethicsScore"] == 0.0 and parsed_hard_gate["tier3Status"] == "FAIL"),
+            f"parsed_hard_gate={parsed_hard_gate}",
+        )
+        check(
+            "Frontend integrates aiReview.ethicsScore bounded by detT3Score and syncs Ledger Tier 3 FAIL badge",
+            "hasAiEthics ? Math.min(detT3Score, aiReview.ethicsScore) : detT3Score" in html
+            and "activeEval.t3Failed ? 'FAIL' :" in html,
+            "missing frontend Ethics score integration or Tier 3 badge parity",
+        )
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -3456,8 +3456,10 @@ def _parse_ai_review_payload(parsed: Dict[str, Any], req: ReviewRequest, provide
         raw_eth = _safe_float(parsed.get("ethicsScore"))
         defense_score = round(max(0.0, min(15.0, raw_def if raw_def is not None else det["defenseScore"])), 1)
         pac_geo_score = round(max(0.0, min(15.0, raw_pac if raw_pac is not None else det["pacGeoScore"])), 1)
-        ethics_score = round(max(0.0, min(30.0, raw_eth if raw_eth is not None else (defense_score + pac_geo_score))), 1)
-        t3_status = "FAIL" if str(parsed.get("tier3Status", "")).upper() == "FAIL" else "PASS"
+        combined_eth = round(defense_score + pac_geo_score, 1)
+        chosen_eth = raw_eth if (raw_eth is not None and raw_eth > 0) else (combined_eth if combined_eth > 0 else det["ethicsScore"])
+        ethics_score = round(max(0.0, min(30.0, chosen_eth)), 1)
+        t3_status = "PASS"
 
     return {
         "summaryText": parsed["summaryText"].strip(),
@@ -4441,7 +4443,9 @@ HTML_PAGE = """<!DOCTYPE html>
       if (t3.pacDisbursements4yrUsd > 0 || t3.ldaFlag) hardGateReasons.push('Tier 3 Rule 3.2: PAC/lobbying disbursements violate zero-tolerance rule.');
 
       const detT3Score = policyMode === 'STRICT' ? t3.strictScore : t3.standardScore;
-      const clampedT3 = Math.max(0, Math.min(30, Number(Number(detT3Score || 0).toFixed(1))));
+      const hasAiEthics = typeof aiReview?.ethicsScore === 'number' && Number.isFinite(aiReview.ethicsScore) && aiReview.ethicsScore > 0;
+      const effectiveT3 = hasAiEthics ? Math.min(detT3Score, aiReview.ethicsScore) : detT3Score;
+      const clampedT3 = Math.max(0, Math.min(30, Number(Number(effectiveT3 || 0).toFixed(1))));
       const t1Failed = Boolean(
         t1.prohibitedSectorFlag || !t1.corePermissible || aiReview?.tier1QualitativeFlag
         || t1.preferredShareFlag || PREFERRED_SHARE_REGEX.test(stock.ticker)
@@ -8359,9 +8363,9 @@ HTML_PAGE = """<!DOCTYPE html>
                         <button onClick={() => setExpandedTier(expandedTier === 3 ? null : 3)} className="w-full p-3.5 text-left space-y-3">
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-semibold text-white flex items-center gap-2"><UiIcon name="globe" className="w-4 h-4 text-[#D4AF37]" />Ethics, Defense &amp; PAC</span>
-                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${(policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus) === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : 'bg-red-950/70 text-red-300'}`}>{policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus}</span>
+                            <span className={`text-[10px] font-tabular font-bold px-2 py-0.5 rounded-full ${activeEval.t3Failed ? 'bg-red-950/70 text-red-300' : (policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus) === 'PASS' ? 'bg-[#064E3B]/70 text-emerald-300' : 'bg-red-950/70 text-red-300'}`}>{activeEval.t3Failed ? 'FAIL' : (policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus)}</span>
                           </div>
-                          <ThresholdBar label="Dual-Use DoD Obligations" valuePct={activeStock.tier3.dodRatioPct} thresholdPct={1.0} maxScalePct={2.0} breached={Boolean((activeStock.tier3.geopoliticalFlag && (policyMode === 'STRICT' || (activeStock.tier3.geopoliticalFlag.mode || 'ALL') !== 'STRICT')) || activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0)} />
+                          <ThresholdBar label="Dual-Use DoD Obligations" valuePct={activeStock.tier3.dodRatioPct} thresholdPct={1.0} maxScalePct={2.0} breached={Boolean(activeEval.t3Failed || (activeStock.tier3.geopoliticalFlag && (policyMode === 'STRICT' || (activeStock.tier3.geopoliticalFlag.mode || 'ALL') !== 'STRICT')) || activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0)} />
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[10px] font-tabular border-t border-emerald-950/80">
                             <span className={`whitespace-nowrap ${activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'text-red-300 font-semibold' : 'text-emerald-300/80'}`}>SIPRI: {activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'FLAG' : 'CLEAR'}</span>
                             <span className={`whitespace-nowrap ${activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'text-red-300 font-semibold' : 'text-emerald-300/80'}`}>PAC/LDA: {activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'FLAG' : 'CLEAR'}</span>
@@ -8539,7 +8543,7 @@ HTML_PAGE = """<!DOCTYPE html>
                         <div>Cash &amp; Marketable: {fmtUsd(activeStock.tier2.cashAndMarketableUsd)} ÷ 36M Cap {fmtUsd(activeStock.marketCap36m)} ({activeStock.tier2.cashRatio36mPct?.toFixed(2) ?? 'N/A'}%)</div>
                       </div>
                       <div className="p-4 rounded-xl bg-[#15120A] border border-[#D4AF37]/40 space-y-1.5">
-                        <div className="font-bold text-[#F3DC8B]">Ethics, Defense &amp; PAC ({policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus})</div>
+                        <div className="font-bold text-[#F3DC8B]">Ethics, Defense &amp; PAC ({activeEval.t3Failed ? 'FAIL' : (policyMode === 'STRICT' ? activeStock.tier3.strictStatus : activeStock.tier3.standardStatus)})</div>
                         <div><strong>Kinetic Weapons (SIPRI / PSC 10–14):</strong> {activeStock.tier3.sipriMatch || activeStock.tier3.kineticDodUsd > 0 ? 'FLAGGED (0% Cap)' : 'Clear'}</div>
                         <div><strong>DoD Dual-Use Cloud/IT:</strong> {Number(activeStock.tier3?.dodRatioPct || 0).toFixed(2)}% ({fmtUsd(activeStock.tier3?.dodAwardsUsd)}, Cap &lt;1.00%)</div>
                         <div><strong>PAC / Lobbying (4-Yr):</strong> {activeStock.tier3.pacDisbursements4yrUsd > 0 || activeStock.tier3.ldaFlag ? 'FLAGGED' : 'Clear'}</div>
