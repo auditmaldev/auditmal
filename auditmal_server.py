@@ -31,16 +31,28 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 _HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+_HTTP_CLIENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
 
 def _get_http_client() -> httpx.AsyncClient:
-    global _HTTP_CLIENT
-    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+    global _HTTP_CLIENT, _HTTP_CLIENT_LOOP
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if (
+        _HTTP_CLIENT is None
+        or _HTTP_CLIENT.is_closed
+        or (loop is not None and _HTTP_CLIENT_LOOP is not None and loop is not _HTTP_CLIENT_LOOP)
+    ):
         _HTTP_CLIENT = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=30, keepalive_expiry=30.0),
             timeout=httpx.Timeout(12.0, connect=5.0),
             follow_redirects=True,
         )
+        _HTTP_CLIENT_LOOP = loop
+    elif loop is not None and _HTTP_CLIENT_LOOP is None:
+        _HTTP_CLIENT_LOOP = loop
     return _HTTP_CLIENT
 
 try:
@@ -70,6 +82,8 @@ except ImportError:
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("auditmal")
 
 SESSION_IDLE_TTL_SEC = 24 * 3600
@@ -2718,8 +2732,9 @@ async def _enrich_quote_with_official_apis(sym: str, quote_data: Dict[str, Any],
         try:
             client = _get_http_client()
             if True:
-                snap_url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(sym)}/snapshot"
-                bars_url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(sym)}/bars"
+                alpaca_sym = _alpaca_symbol(sym)
+                snap_url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(alpaca_sym)}/snapshot"
+                bars_url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(alpaca_sym)}/bars"
                 reqs = [
                     client.get(snap_url, params={"feed": "iex"}, headers=headers, timeout=8.0),
                     client.get(bars_url, params={
@@ -8785,7 +8800,7 @@ async def _alpaca_chart_bars(sym: str, tf: str) -> List[Dict[str, Any]]:
         "5Y": ("1Week", now - datetime.timedelta(days=1830)),
     }
     timeframe, start_dt = tf_map.get(tf, ("1Day", now - datetime.timedelta(days=370)))
-    url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(sym)}/bars"
+    url = f"https://data.alpaca.markets/v2/stocks/{quote_plus(_alpaca_symbol(sym))}/bars"
     params = {
         "timeframe": timeframe,
         "start": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -8828,15 +8843,33 @@ async def _alpaca_chart_bars(sym: str, tf: str) -> List[Dict[str, Any]]:
         return []
 
 
+def _alpaca_symbol(sym: str) -> str:
+    """Convert Yahoo-style hyphenated class tickers (e.g. BRK-B) to Alpaca dot format (BRK.B)."""
+    return sym.strip().upper().replace("-", ".")
+
+
 async def _alpaca_batch_snapshots(tickers: List[str]) -> Dict[str, Dict[str, float]]:
     if not ALPACA_API_KEY or not ALPACA_API_SECRET or not tickers:
         return {}
     url = "https://data.alpaca.markets/v2/stocks/snapshots"
     headers = {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_API_SECRET}
+    alpaca_to_orig: Dict[str, str] = {}
+    for t in tickers:
+        a_sym = _alpaca_symbol(t)
+        if a_sym:
+            alpaca_to_orig[a_sym] = t
+    if not alpaca_to_orig:
+        return {}
     out: Dict[str, Dict[str, float]] = {}
     try:
-        resp = await _get_http_client().get(url, params={"symbols": ",".join(tickers), "feed": "iex"}, headers=headers, timeout=8.0)
+        resp = await _get_http_client().get(
+            url,
+            params={"symbols": ",".join(alpaca_to_orig.keys()), "feed": "iex"},
+            headers=headers,
+            timeout=8.0,
+        )
         if resp.status_code != 200:
+            logger.warning("Alpaca batch snapshots returned HTTP %s", resp.status_code)
             return {}
         data = resp.json() or {}
         for sym, snap in data.items():
@@ -8849,7 +8882,8 @@ async def _alpaca_batch_snapshots(tickers: List[str]) -> Dict[str, Dict[str, flo
             prev_p = float(prev.get("c") or daily.get("o") or 0)
             if last_p > 0:
                 chg_pct = ((last_p - prev_p) / prev_p * 100.0) if prev_p > 0 else 0.0
-                out[sym] = {"price": round(last_p, 2), "change_pct": round(chg_pct, 2)}
+                orig_sym = alpaca_to_orig.get(sym, sym)
+                out[orig_sym] = {"price": round(last_p, 2), "change_pct": round(chg_pct, 2)}
     except Exception as exc:
         logger.warning("Alpaca batch snapshots failed: %s", exc)
     return out
