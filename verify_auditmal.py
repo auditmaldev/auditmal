@@ -532,6 +532,270 @@ def main() -> int:
             and "ethicsBorderlineReason" in html,
             "missing N/A rendering for null t3Score in frontend",
         )
+
+        # 6. Stripe Billing & Webhooks (mocked Stripe client, real HMAC webhook signatures)
+        print("\n6. Stripe Billing & Webhooks (mocked)")
+        import hashlib, hmac, json, time as _time
+        from types import SimpleNamespace
+
+        orig_env = {
+            k: os.environ.get(k)
+            for k in (
+                "STRIPE_SECRET_KEY",
+                "STRIPE_WEBHOOK_SECRET",
+                "STRIPE_PRICE_ID_MONTHLY",
+                "STRIPE_PRICE_ID_ANNUAL",
+                "STRIPE_PORTAL_CONFIGURATION_ID",
+            )
+        }
+        orig_get_stripe_client = auditmal_server._get_stripe_client
+        try:
+            wh_secret = "whsec_verify_test_secret_12345"
+            os.environ["STRIPE_SECRET_KEY"] = "sk_test_mock_verify"
+            os.environ["STRIPE_WEBHOOK_SECRET"] = wh_secret
+            os.environ["STRIPE_PRICE_ID_MONTHLY"] = "price_mock_monthly_cad"
+            os.environ["STRIPE_PRICE_ID_ANNUAL"] = "price_mock_annual_cad"
+            os.environ["STRIPE_PORTAL_CONFIGURATION_ID"] = "bpc_mock_portal"
+
+            # Sign up a fresh test user for billing flows
+            b_client = TestClient(auditmal_server.app, raise_server_exceptions=False)
+            b_client.get("/")
+            b_csrf = b_client.cookies.get("auditmal_csrf", "")
+            b_email = f"billing_{uuid.uuid4().hex[:8]}@example.com"
+            b_uname = f"bill_{uuid.uuid4().hex[:6]}"
+            r_b_signup = b_client.post(
+                "/api/auth/signup",
+                json={"email": b_email, "password": "StrongBillingPassword123!", "username": b_uname},
+                headers={"X-CSRF-Token": b_csrf},
+            )
+            check("Billing test user signup", r_b_signup.status_code == 200, f"status={r_b_signup.status_code}")
+            b_user_id = r_b_signup.json()["user"]["id"]
+            b_csrf = b_client.cookies.get("auditmal_csrf", b_csrf)
+
+            r_cfg = b_client.get("/api/billing/config")
+            cfg_body = r_cfg.json()
+            check(
+                "GET /api/billing/config returns CAD 8.99 monthly & 79.99 annual",
+                r_cfg.status_code == 200
+                and cfg_body.get("enabled") is True
+                and cfg_body.get("currency") == "CAD"
+                and [p["amount_cents"] for p in cfg_body.get("plans", [])] == [899, 7999],
+                str(cfg_body),
+            )
+
+            mock_state = {
+                "checkout_calls": 0,
+                "subs": {
+                    "sub_active_new": {
+                        "id": "sub_active_new",
+                        "customer": "cus_mock_1",
+                        "status": "active",
+                        "cancel_at_period_end": False,
+                        "current_period_end": int(_time.time()) + 30 * 86400,
+                        "metadata": {"user_id": str(b_user_id), "plan_interval": "year"},
+                        "items": {"data": [{"price": {"recurring": {"interval": "year"}}}]},
+                    },
+                    "sub_old_canceled": {
+                        "id": "sub_old_canceled",
+                        "customer": "cus_mock_1",
+                        "status": "canceled",
+                        "cancel_at_period_end": False,
+                        "current_period_end": int(_time.time()) - 86400,
+                        "metadata": {"user_id": str(b_user_id), "plan_interval": "month"},
+                        "items": {"data": [{"price": {"recurring": {"interval": "month"}}}]},
+                    },
+                },
+            }
+
+            class _MockStripeV1:
+                class customers:
+                    @staticmethod
+                    def create(params=None, options=None):
+                        return {"id": "cus_mock_1"}
+
+                class checkout:
+                    class sessions:
+                        @staticmethod
+                        def create(params=None, options=None):
+                            mock_state["checkout_calls"] += 1
+                            return {
+                                "id": f"cs_mock_{mock_state['checkout_calls']}",
+                                "url": f"https://checkout.stripe.com/c/pay/cs_mock_{mock_state['checkout_calls']}",
+                            }
+
+                        @staticmethod
+                        def retrieve(sid):
+                            return {
+                                "id": sid,
+                                "status": "complete",
+                                "payment_status": "paid",
+                                "customer": "cus_mock_1",
+                                "subscription": "sub_active_new",
+                                "client_reference_id": str(b_user_id),
+                                "metadata": {"user_id": str(b_user_id)},
+                            }
+
+                class subscriptions:
+                    @staticmethod
+                    def retrieve(sub_id):
+                        return mock_state["subs"][sub_id]
+
+                class billing_portal:
+                    class sessions:
+                        @staticmethod
+                        def create(params=None):
+                            return {"url": "https://billing.stripe.com/p/session/mock_portal_1"}
+
+            auditmal_server._get_stripe_client = lambda: SimpleNamespace(v1=_MockStripeV1())
+
+            # Checkout creation + idempotent retry with same client_request_key
+            r_chk1 = b_client.post(
+                "/api/billing/checkout",
+                json={"interval": "year", "client_request_key": "req-key-1"},
+                headers={"X-CSRF-Token": b_csrf},
+            )
+            r_chk2 = b_client.post(
+                "/api/billing/checkout",
+                json={"interval": "year", "client_request_key": "req-key-1"},
+                headers={"X-CSRF-Token": b_csrf},
+            )
+            check(
+                "POST /api/billing/checkout idempotent retry reuses original session",
+                r_chk1.status_code == 200
+                and r_chk2.status_code == 200
+                and r_chk1.json()["session_id"] == r_chk2.json()["session_id"]
+                and r_chk2.json().get("reused") is True
+                and mock_state["checkout_calls"] == 1,
+                f"c1={r_chk1.text}, c2={r_chk2.text}, calls={mock_state['checkout_calls']}",
+            )
+
+            def _sign_wh(payload_dict: dict) -> tuple:
+                raw = json.dumps(payload_dict).encode("utf-8")
+                ts = str(int(_time.time()))
+                sig = hmac.new(wh_secret.encode("utf-8"), f"{ts}.".encode("utf-8") + raw, hashlib.sha256).hexdigest()
+                return raw, f"t={ts},v1={sig}"
+
+            # Bad signature rejected
+            r_bad_wh = b_client.post("/api/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "t=1,v1=bad"})
+            check("Webhook rejects invalid Stripe-Signature with 400", r_bad_wh.status_code == 400, f"status={r_bad_wh.status_code}")
+
+            # checkout.session.completed activates PRO
+            ev_complete = {
+                "id": "evt_complete_1",
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": "cs_mock_1",
+                        "customer": "cus_mock_1",
+                        "subscription": "sub_active_new",
+                        "client_reference_id": str(b_user_id),
+                        "metadata": {"user_id": str(b_user_id)},
+                    }
+                },
+            }
+            raw_ev, sig_ev = _sign_wh(ev_complete)
+            r_wh1 = b_client.post("/api/webhooks/stripe", content=raw_ev, headers={"Stripe-Signature": sig_ev})
+            r_st1 = b_client.get("/api/billing/status")
+            check(
+                "Webhook checkout.session.completed upgrades user to PRO",
+                r_wh1.status_code == 200 and r_st1.status_code == 200 and r_st1.json().get("is_pro") is True and r_st1.json().get("plan_tier") == "PRO",
+                f"wh={r_wh1.text}, st={r_st1.text}",
+            )
+
+            # Duplicate webhook delivery is deduplicated
+            r_wh_dup = b_client.post("/api/webhooks/stripe", content=raw_ev, headers={"Stripe-Signature": sig_ev})
+            check(
+                "Duplicate webhook event_id returns duplicate=True",
+                r_wh_dup.status_code == 200 and r_wh_dup.json().get("duplicate") is True,
+                r_wh_dup.text,
+            )
+
+            # Stale older canceled subscription webhook does not overwrite newer active subscription
+            ev_stale = {
+                "id": "evt_stale_old_sub",
+                "type": "customer.subscription.deleted",
+                "data": {
+                    "object": {
+                        "id": "sub_old_canceled",
+                        "customer": "cus_mock_1",
+                        "status": "canceled",
+                        "metadata": {"user_id": str(b_user_id)},
+                    }
+                },
+            }
+            raw_stale, sig_stale = _sign_wh(ev_stale)
+            r_wh_stale = b_client.post("/api/webhooks/stripe", content=raw_stale, headers={"Stripe-Signature": sig_stale})
+            r_st_after_stale = b_client.get("/api/billing/status")
+            check(
+                "Stale older canceled sub webhook does not downgrade newer active sub",
+                r_wh_stale.status_code == 200 and r_st_after_stale.json().get("is_pro") is True,
+                f"st={r_st_after_stale.text}",
+            )
+
+            # Webhook arriving for unknown / not-yet-saved user returns 500 so Stripe retries
+            ev_unknown = {
+                "id": "evt_unknown_user",
+                "type": "customer.subscription.updated",
+                "data": {
+                    "object": {
+                        "id": "sub_missing",
+                        "customer": "cus_missing",
+                        "status": "active",
+                        "metadata": {"user_id": "99999999"},
+                    }
+                },
+            }
+            mock_state["subs"]["sub_missing"] = {
+                "id": "sub_missing",
+                "customer": "cus_missing",
+                "status": "active",
+                "metadata": {"user_id": "99999999"},
+            }
+            raw_unk, sig_unk = _sign_wh(ev_unknown)
+            r_wh_unk = b_client.post("/api/webhooks/stripe", content=raw_unk, headers={"Stripe-Signature": sig_unk})
+            check(
+                "Webhook for unready/missing user returns 500 for Stripe retry",
+                r_wh_unk.status_code == 500,
+                f"status={r_wh_unk.status_code}",
+            )
+
+            # Customer Portal session creation
+            r_portal = b_client.post("/api/billing/portal", headers={"X-CSRF-Token": b_csrf})
+            check(
+                "POST /api/billing/portal returns Stripe portal URL",
+                r_portal.status_code == 200 and "billing.stripe.com" in (r_portal.json().get("url") or ""),
+                r_portal.text,
+            )
+
+            # Current active subscription canceled revokes PRO -> FREE
+            mock_state["subs"]["sub_active_new"]["status"] = "canceled"
+            ev_del = {
+                "id": "evt_del_active",
+                "type": "customer.subscription.deleted",
+                "data": {
+                    "object": {
+                        "id": "sub_active_new",
+                        "customer": "cus_mock_1",
+                        "status": "canceled",
+                        "metadata": {"user_id": str(b_user_id)},
+                    }
+                },
+            }
+            raw_del, sig_del = _sign_wh(ev_del)
+            r_wh_del = b_client.post("/api/webhooks/stripe", content=raw_del, headers={"Stripe-Signature": sig_del})
+            r_st_after_del = b_client.get("/api/billing/status")
+            check(
+                "Webhook customer.subscription.deleted revokes PRO to FREE",
+                r_wh_del.status_code == 200 and r_st_after_del.json().get("is_pro") is False and r_st_after_del.json().get("plan_tier") == "FREE",
+                f"st={r_st_after_del.text}",
+            )
+        finally:
+            auditmal_server._get_stripe_client = orig_get_stripe_client
+            for k, v in orig_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     finally:
         auditmal_server.USER_DB_PATH = orig_user_db
         shutil.rmtree(tmp_dir, ignore_errors=True)

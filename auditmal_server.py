@@ -63,6 +63,11 @@ except ImportError:
     _PG_INTEGRITY_ERROR = sqlite3.IntegrityError  # type: ignore[assignment]
 
 try:
+    import stripe as _stripe_sdk
+except ImportError:
+    _stripe_sdk = None  # type: ignore[assignment]
+
+try:
     from argon2 import PasswordHasher as _Argon2PasswordHasher
     from argon2.exceptions import InvalidHashError as _Argon2InvalidHashError
     from argon2.exceptions import VerifyMismatchError as _Argon2VerifyMismatchError
@@ -460,6 +465,12 @@ def init_user_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_tier TEXT NOT NULL DEFAULT 'FREE'")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_subscription_id TEXT")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_status TEXT")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_interval TEXT")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS current_period_end DOUBLE PRECISION")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS cancel_at_period_end INTEGER NOT NULL DEFAULT 0")
             for uid, uemail, _uname in conn.execute("SELECT id, email, username FROM users").fetchall():
                 if _is_permanent_admin_email(uemail):
                     conn.execute(
@@ -545,6 +556,31 @@ def init_user_db() -> None:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_usage_key_day ON chat_usage(quota_key, day_key)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS stripe_checkout_operations (
+                    idempotency_key TEXT PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    plan_interval TEXT NOT NULL,
+                    price_id TEXT NOT NULL,
+                    stripe_session_id TEXT,
+                    checkout_url TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at DOUBLE PRECISION NOT NULL,
+                    updated_at DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_stripe_checkout_ops_user ON stripe_checkout_operations(user_id)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    processed_at DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
         return
 
     with user_db_conn() as conn:
@@ -575,6 +611,18 @@ def init_user_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
         if "plan_tier" not in existing_user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'FREE'")
+        if "stripe_customer_id" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN stripe_customer_id TEXT")
+        if "stripe_subscription_id" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN stripe_subscription_id TEXT")
+        if "subscription_status" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN subscription_status TEXT")
+        if "subscription_interval" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN subscription_interval TEXT")
+        if "current_period_end" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN current_period_end REAL")
+        if "cancel_at_period_end" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN cancel_at_period_end INTEGER NOT NULL DEFAULT 0")
         missing_canon = conn.execute("SELECT id, email FROM users WHERE canonical_email IS NULL").fetchall()
         for uid, uemail in missing_canon:
             try:
@@ -683,6 +731,31 @@ def init_user_db() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_usage_key_day ON chat_usage(quota_key, day_key)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stripe_checkout_operations (
+                idempotency_key TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                plan_interval TEXT NOT NULL,
+                price_id TEXT NOT NULL,
+                stripe_session_id TEXT,
+                checkout_url TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_stripe_checkout_ops_user ON stripe_checkout_operations(user_id)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+                event_id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                processed_at REAL NOT NULL
+            )
+            """
+        )
 
 
 CACHE_VERSION = "v11"
@@ -2555,6 +2628,591 @@ async def startup_sync():
         await tb.sync_universe()
     except Exception as exc:
         logger.warning("Startup sync skipped: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Stripe Billing (Subscriptions, Customer Portal & Webhooks)
+# ---------------------------------------------------------------------------
+
+class BillingCheckoutRequest(BaseModel):
+    interval: str = "month"
+    client_request_key: Optional[str] = None
+
+
+def _stripe_cfg() -> Dict[str, str]:
+    return {
+        "secret_key": os.getenv("STRIPE_SECRET_KEY", "").strip(),
+        "webhook_secret": os.getenv("STRIPE_WEBHOOK_SECRET", "").strip(),
+        "price_monthly": os.getenv("STRIPE_PRICE_ID_MONTHLY", "").strip(),
+        "price_annual": os.getenv("STRIPE_PRICE_ID_ANNUAL", "").strip(),
+        "portal_config_id": os.getenv("STRIPE_PORTAL_CONFIGURATION_ID", "").strip(),
+        "app_base_url": os.getenv("APP_BASE_URL", "").strip().rstrip("/"),
+    }
+
+
+def _get_stripe_client() -> Any:
+    if _stripe_sdk is None:
+        raise HTTPException(status_code=503, detail="Stripe SDK is not installed on this server.")
+    secret_key = _stripe_cfg()["secret_key"]
+    if not secret_key:
+        raise HTTPException(status_code=503, detail="Stripe billing is not configured on this server.")
+    return _stripe_sdk.StripeClient(secret_key)
+
+
+def _resolve_billing_base_url(request: Request) -> str:
+    env_url = _stripe_cfg()["app_base_url"]
+    if env_url and (env_url.startswith("https://") or env_url.startswith("http://")):
+        return env_url
+    return str(request.base_url).rstrip("/")
+
+
+def _stripe_obj_get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _extract_subscription_details(sub: Any) -> Dict[str, Any]:
+    sub_id = _stripe_obj_get(sub, "id")
+    status = str(_stripe_obj_get(sub, "status") or "").strip().lower()
+    cancel_at_period_end = 1 if _stripe_obj_get(sub, "cancel_at_period_end", False) else 0
+    customer = _stripe_obj_get(sub, "customer")
+    customer_id = _stripe_obj_get(customer, "id") if not isinstance(customer, str) else customer
+
+    period_end = _stripe_obj_get(sub, "current_period_end")
+    interval = None
+    items = _stripe_obj_get(sub, "items")
+    items_data = _stripe_obj_get(items, "data", []) if items is not None else []
+    if items_data:
+        first_item = items_data[0]
+        if period_end is None:
+            period_end = _stripe_obj_get(first_item, "current_period_end")
+        price = _stripe_obj_get(first_item, "price")
+        recurring = _stripe_obj_get(price, "recurring")
+        interval = _stripe_obj_get(recurring, "interval")
+    if not interval:
+        md = _stripe_obj_get(sub, "metadata") or {}
+        interval = _stripe_obj_get(md, "plan_interval")
+
+    return {
+        "subscription_id": str(sub_id) if sub_id else None,
+        "customer_id": str(customer_id) if customer_id else None,
+        "status": status or None,
+        "interval": str(interval) if interval else None,
+        "current_period_end": float(period_end) if period_end is not None else None,
+        "cancel_at_period_end": cancel_at_period_end,
+    }
+
+
+def _apply_subscription_state_to_user(
+    conn: Any,
+    user_id: int,
+    sub_obj: Any,
+    customer_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    row = conn.execute(
+        """
+        SELECT email, role, plan_tier, stripe_customer_id, stripe_subscription_id, subscription_status
+        FROM users
+        WHERE id = ?
+        """,
+        (user_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found for billing sync")
+
+    u_email, u_role, u_plan_tier, existing_cust_id, existing_sub_id, existing_status = row
+    eff_role, eff_plan = _effective_entitlements(u_email, u_role, u_plan_tier)
+    details = _extract_subscription_details(sub_obj)
+    new_cust_id = details["customer_id"] or customer_id or existing_cust_id
+    new_sub_id = details["subscription_id"] or existing_sub_id
+    new_status = details["status"] or existing_status
+
+    # Compare-and-set guard: do not let a stale/canceled old subscription overwrite a newer active subscription
+    if (
+        existing_sub_id
+        and new_sub_id
+        and existing_sub_id != new_sub_id
+        and (existing_status or "").lower() in ("active", "trialing")
+        and (new_status or "").lower() in ("canceled", "incomplete_expired", "unpaid")
+    ):
+        return {
+            "plan_tier": eff_plan,
+            "subscription_status": existing_status,
+            "skipped_stale_subscription": True,
+        }
+
+    # Never downgrade permanent admins or PRO_LIFETIME / LIFETIME accounts
+    if eff_role == "admin" or eff_plan in ("PRO_LIFETIME", "LIFETIME"):
+        target_plan = eff_plan
+    elif new_status in ("active", "trialing", "past_due"):
+        target_plan = "PRO"
+    else:
+        target_plan = "FREE"
+
+    conn.execute(
+        """
+        UPDATE users
+        SET plan_tier = ?,
+            stripe_customer_id = COALESCE(?, stripe_customer_id),
+            stripe_subscription_id = ?,
+            subscription_status = ?,
+            subscription_interval = COALESCE(?, subscription_interval),
+            current_period_end = COALESCE(?, current_period_end),
+            cancel_at_period_end = ?
+        WHERE id = ?
+        """,
+        (
+            target_plan,
+            new_cust_id,
+            new_sub_id,
+            new_status,
+            details["interval"],
+            details["current_period_end"],
+            details["cancel_at_period_end"],
+            user_id,
+        ),
+    )
+    return {
+        "plan_tier": target_plan,
+        "subscription_status": new_status,
+        "subscription_interval": details["interval"],
+        "current_period_end": details["current_period_end"],
+        "cancel_at_period_end": bool(details["cancel_at_period_end"]),
+    }
+
+
+def _find_user_id_for_stripe_event(
+    conn: Any,
+    metadata_user_id: Optional[str] = None,
+    client_reference_id: Optional[str] = None,
+    customer_id: Optional[str] = None,
+    subscription_id: Optional[str] = None,
+) -> Optional[int]:
+    for raw_uid in (metadata_user_id, client_reference_id):
+        if raw_uid and str(raw_uid).strip().isdigit():
+            uid = int(str(raw_uid).strip())
+            exists = conn.execute("SELECT id FROM users WHERE id = ?", (uid,)).fetchone()
+            if exists:
+                return uid
+    if subscription_id:
+        row = conn.execute("SELECT id FROM users WHERE stripe_subscription_id = ?", (subscription_id,)).fetchone()
+        if row:
+            return int(row[0])
+    if customer_id:
+        row = conn.execute("SELECT id FROM users WHERE stripe_customer_id = ?", (customer_id,)).fetchone()
+        if row:
+            return int(row[0])
+    return None
+
+
+@app.get("/api/billing/config")
+async def billing_config():
+    cfg = _stripe_cfg()
+    enabled = bool(_stripe_sdk is not None and cfg["secret_key"] and (cfg["price_monthly"] or cfg["price_annual"]))
+    return {
+        "enabled": enabled,
+        "currency": "CAD",
+        "plans": [
+            {
+                "id": "monthly",
+                "interval": "month",
+                "label": "AuditMAL Pro Monthly",
+                "amount_cents": 899,
+                "display_price": "CA$8.99",
+                "period_label": "/ month",
+                "available": bool(cfg["price_monthly"]),
+            },
+            {
+                "id": "annual",
+                "interval": "year",
+                "label": "AuditMAL Pro Annual",
+                "amount_cents": 7999,
+                "display_price": "CA$79.99",
+                "period_label": "/ year",
+                "savings_label": "Save 26%",
+                "available": bool(cfg["price_annual"]),
+            },
+        ],
+    }
+
+
+@app.get("/api/billing/status")
+async def billing_status(
+    request: Request,
+    session_id: Optional[str] = Query(default=None),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    cfg = _stripe_cfg()
+    billing_configured = bool(_stripe_sdk is not None and cfg["secret_key"])
+    uid = int(user["id"])
+
+    # If returning from Stripe Checkout with a session_id, verify ownership & sync fresh subscription state
+    checkout_sync_state = None
+    if session_id and session_id.startswith("cs_") and billing_configured:
+        try:
+            client = _get_stripe_client()
+            sess = client.v1.checkout.sessions.retrieve(session_id)
+            sess_ref = str(_stripe_obj_get(sess, "client_reference_id") or "")
+            sess_md = _stripe_obj_get(sess, "metadata") or {}
+            sess_uid = str(_stripe_obj_get(sess_md, "user_id") or sess_ref)
+            sess_cust = _stripe_obj_get(sess, "customer")
+            sess_cust_id = _stripe_obj_get(sess_cust, "id") if not isinstance(sess_cust, str) else sess_cust
+
+            with user_db_conn() as conn:
+                urow = conn.execute("SELECT stripe_customer_id FROM users WHERE id = ?", (uid,)).fetchone()
+                owned_cust = urow[0] if urow else None
+                if sess_uid != str(uid) and (not owned_cust or owned_cust != sess_cust_id):
+                    raise HTTPException(status_code=403, detail="Checkout session does not belong to this account.")
+
+                sess_status = str(_stripe_obj_get(sess, "status") or "").lower()
+                payment_status = str(_stripe_obj_get(sess, "payment_status") or "").lower()
+                sub_val = _stripe_obj_get(sess, "subscription")
+                sub_id = _stripe_obj_get(sub_val, "id") if not isinstance(sub_val, str) else sub_val
+                if sub_id:
+                    fresh_sub = client.v1.subscriptions.retrieve(sub_id)
+                    _apply_subscription_state_to_user(conn, uid, fresh_sub, customer_id=sess_cust_id)
+                    conn.execute(
+                        "UPDATE stripe_checkout_operations SET status = ?, updated_at = ? WHERE stripe_session_id = ?",
+                        ("completed" if sess_status == "complete" else sess_status or "created", time.time(), session_id),
+                    )
+                checkout_sync_state = {
+                    "session_id": session_id,
+                    "status": sess_status,
+                    "payment_status": payment_status,
+                }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Checkout session status sync failed for user=%s: %s", uid, exc)
+
+    with user_db_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT email, role, plan_tier, stripe_customer_id, stripe_subscription_id,
+                   subscription_status, subscription_interval, current_period_end, cancel_at_period_end
+            FROM users
+            WHERE id = ?
+            """,
+            (uid,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    email, role, plan_tier, cust_id, sub_id, sub_status, sub_interval, period_end, cancel_at_end = row
+    eff_role, eff_plan = _effective_entitlements(email, role, plan_tier)
+    is_pro = eff_role == "admin" or eff_plan in ("PRO", "PRO_LIFETIME", "LIFETIME")
+    return {
+        "plan_tier": eff_plan,
+        "is_pro": is_pro,
+        "is_lifetime": eff_role == "admin" or eff_plan in ("PRO_LIFETIME", "LIFETIME"),
+        "subscription_status": sub_status,
+        "subscription_interval": sub_interval,
+        "current_period_end": period_end,
+        "cancel_at_period_end": bool(cancel_at_end),
+        "has_stripe_customer": bool(cust_id),
+        "has_subscription": bool(sub_id),
+        "billing_configured": billing_configured,
+        "checkout_sync": checkout_sync_state,
+    }
+
+
+@app.post("/api/billing/checkout")
+async def billing_create_checkout(
+    req: BillingCheckoutRequest,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+    _: None = Depends(verify_csrf),
+):
+    interval = (req.interval or "month").strip().lower()
+    if interval not in ("month", "year"):
+        raise HTTPException(status_code=400, detail="Billing interval must be 'month' or 'year'.")
+
+    cfg = _stripe_cfg()
+    price_id = cfg["price_monthly"] if interval == "month" else cfg["price_annual"]
+    if not price_id:
+        raise HTTPException(status_code=503, detail=f"Stripe price for '{interval}' plan is not configured.")
+
+    uid = int(user["id"])
+    with user_db_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT email, role, plan_tier, stripe_customer_id, stripe_subscription_id, subscription_status
+            FROM users
+            WHERE id = ?
+            """,
+            (uid,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+        email, role, plan_tier, cust_id, sub_id, sub_status = row
+        eff_role, eff_plan = _effective_entitlements(email, role, plan_tier)
+        if eff_role == "admin" or eff_plan in ("PRO_LIFETIME", "LIFETIME"):
+            raise HTTPException(status_code=400, detail="Your account already has permanent Pro Lifetime access.")
+        if sub_id and (sub_status or "").lower() in ("active", "trialing", "past_due"):
+            raise HTTPException(
+                status_code=409,
+                detail="You already have an active subscription. Use Manage Billing to switch plans or update your card.",
+            )
+
+        raw_key = (req.client_request_key or "").strip()
+        if raw_key:
+            idempotency_key = f"chk-{uid}-{hashlib.sha256(f'{uid}:{interval}:{price_id}:{raw_key}'.encode()).hexdigest()[:32]}"
+        else:
+            bucket = int(time.time() // 30)
+            idempotency_key = f"chk-{uid}-{interval}-{bucket}"
+
+        existing_op = conn.execute(
+            """
+            SELECT stripe_session_id, checkout_url, status, plan_interval, price_id
+            FROM stripe_checkout_operations
+            WHERE idempotency_key = ? AND user_id = ?
+            """,
+            (idempotency_key, uid),
+        ).fetchone()
+        if existing_op and existing_op[1] and existing_op[2] in ("created", "completed"):
+            return {
+                "url": existing_op[1],
+                "session_id": existing_op[0],
+                "idempotency_key": idempotency_key,
+                "reused": True,
+            }
+
+        now = time.time()
+        if not existing_op:
+            conn.execute(
+                """
+                INSERT INTO stripe_checkout_operations
+                    (idempotency_key, user_id, plan_interval, price_id, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (idempotency_key, uid, interval, price_id, now, now),
+            )
+
+    client = _get_stripe_client()
+
+    # Ensure durable Stripe Customer exists and is persisted before creating Checkout Session
+    if not cust_id:
+        customer = client.v1.customers.create(
+            params={
+                "email": email,
+                "metadata": {"user_id": str(uid), "app": "auditmal"},
+            },
+            options={"idempotency_key": f"auditmal-customer-{uid}"},
+        )
+        cust_id = str(_stripe_obj_get(customer, "id"))
+        with user_db_conn() as conn:
+            conn.execute(
+                "UPDATE users SET stripe_customer_id = COALESCE(stripe_customer_id, ?) WHERE id = ?",
+                (cust_id, uid),
+            )
+
+    base_url = _resolve_billing_base_url(request)
+    try:
+        session = client.v1.checkout.sessions.create(
+            params={
+                "mode": "subscription",
+                "ui_mode": "hosted_page",
+                "customer": cust_id,
+                "client_reference_id": str(uid),
+                "line_items": [{"price": price_id, "quantity": 1}],
+                "allow_promotion_codes": True,
+                "metadata": {"user_id": str(uid), "app": "auditmal", "plan_interval": interval},
+                "subscription_data": {
+                    "metadata": {"user_id": str(uid), "app": "auditmal", "plan_interval": interval},
+                },
+                "success_url": f"{base_url}/?billing=success&session_id={{CHECKOUT_SESSION_ID}}",
+                "cancel_url": f"{base_url}/?billing=canceled",
+            },
+            options={"idempotency_key": idempotency_key},
+        )
+    except Exception as exc:
+        logger.error("Stripe Checkout Session creation failed for user=%s: %s", uid, exc)
+        with user_db_conn() as conn:
+            conn.execute(
+                "UPDATE stripe_checkout_operations SET status = 'failed', updated_at = ? WHERE idempotency_key = ?",
+                (time.time(), idempotency_key),
+            )
+        raise HTTPException(status_code=502, detail="Could not start Stripe Checkout. Please try again.")
+
+    sess_id = str(_stripe_obj_get(session, "id") or "")
+    sess_url = str(_stripe_obj_get(session, "url") or "")
+    with user_db_conn() as conn:
+        conn.execute(
+            """
+            UPDATE stripe_checkout_operations
+            SET stripe_session_id = ?, checkout_url = ?, status = 'created', updated_at = ?
+            WHERE idempotency_key = ?
+            """,
+            (sess_id, sess_url, time.time(), idempotency_key),
+        )
+    return {
+        "url": sess_url,
+        "session_id": sess_id,
+        "idempotency_key": idempotency_key,
+        "reused": False,
+    }
+
+
+@app.post("/api/billing/portal")
+async def billing_create_portal(
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+    _: None = Depends(verify_csrf),
+):
+    uid = int(user["id"])
+    with user_db_conn() as conn:
+        row = conn.execute("SELECT stripe_customer_id FROM users WHERE id = ?", (uid,)).fetchone()
+    cust_id = row[0] if row else None
+    if not cust_id:
+        raise HTTPException(status_code=400, detail="No Stripe billing profile exists for this account yet.")
+
+    client = _get_stripe_client()
+    cfg = _stripe_cfg()
+    base_url = _resolve_billing_base_url(request)
+    portal_params: Dict[str, Any] = {
+        "customer": cust_id,
+        "return_url": f"{base_url}/?billing=portal_return",
+    }
+    if cfg["portal_config_id"]:
+        portal_params["configuration"] = cfg["portal_config_id"]
+
+    try:
+        portal_session = client.v1.billing_portal.sessions.create(params=portal_params)
+    except Exception as exc:
+        logger.error("Stripe Customer Portal creation failed for user=%s: %s", uid, exc)
+        raise HTTPException(status_code=502, detail="Could not open Stripe Customer Portal.")
+
+    return {"url": str(_stripe_obj_get(portal_session, "url") or "")}
+
+
+@app.post("/api/webhooks/stripe")
+async def stripe_webhook(request: Request):
+    if _stripe_sdk is None:
+        raise HTTPException(status_code=503, detail="Stripe SDK unavailable.")
+    cfg = _stripe_cfg()
+    webhook_secret = cfg["webhook_secret"]
+    if not webhook_secret:
+        raise HTTPException(status_code=503, detail="Stripe webhook secret is not configured.")
+
+    raw_body = await request.body()
+    sig_header = request.headers.get("stripe-signature", "")
+    if not sig_header:
+        raise HTTPException(status_code=400, detail="Missing Stripe-Signature header.")
+
+    try:
+        event = _stripe_sdk.Webhook.construct_event(raw_body, sig_header, webhook_secret)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid Stripe webhook payload.")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid Stripe webhook signature.")
+
+    event_id = str(_stripe_obj_get(event, "id") or "")
+    event_type = str(_stripe_obj_get(event, "type") or "")
+    data_obj = _stripe_obj_get(_stripe_obj_get(event, "data"), "object")
+
+    if not event_id or not event_type:
+        raise HTTPException(status_code=400, detail="Malformed Stripe event.")
+
+    # Fast deduplication check before external Stripe retrieval
+    with user_db_conn() as conn:
+        seen = conn.execute("SELECT 1 FROM stripe_webhook_events WHERE event_id = ?", (event_id,)).fetchone()
+        if seen:
+            return {"received": True, "duplicate": True, "event_id": event_id}
+
+    handled_types = {
+        "checkout.session.completed",
+        "invoice.paid",
+        "invoice.payment_failed",
+        "customer.subscription.created",
+        "customer.subscription.updated",
+        "customer.subscription.deleted",
+    }
+
+    if event_type not in handled_types:
+        with user_db_conn() as conn:
+            conn.execute(
+                "INSERT INTO stripe_webhook_events (event_id, event_type, processed_at) VALUES (?, ?, ?)",
+                (event_id, event_type, time.time()),
+            )
+        return {"received": True, "ignored": True, "event_type": event_type}
+
+    client = _get_stripe_client()
+    sub_id: Optional[str] = None
+    cust_id: Optional[str] = None
+    metadata_uid: Optional[str] = None
+    client_ref_id: Optional[str] = None
+    session_id_for_op: Optional[str] = None
+
+    if event_type == "checkout.session.completed":
+        session_id_for_op = _stripe_obj_get(data_obj, "id")
+        sub_val = _stripe_obj_get(data_obj, "subscription")
+        sub_id = _stripe_obj_get(sub_val, "id") if not isinstance(sub_val, str) else sub_val
+        cust_val = _stripe_obj_get(data_obj, "customer")
+        cust_id = _stripe_obj_get(cust_val, "id") if not isinstance(cust_val, str) else cust_val
+        md = _stripe_obj_get(data_obj, "metadata") or {}
+        metadata_uid = _stripe_obj_get(md, "user_id")
+        client_ref_id = _stripe_obj_get(data_obj, "client_reference_id")
+    elif event_type in ("invoice.paid", "invoice.payment_failed"):
+        sub_val = _stripe_obj_get(data_obj, "subscription")
+        if not sub_val:
+            parent = _stripe_obj_get(data_obj, "parent")
+            sub_details = _stripe_obj_get(parent, "subscription_details") if parent else None
+            sub_val = _stripe_obj_get(sub_details, "subscription") if sub_details else None
+        sub_id = _stripe_obj_get(sub_val, "id") if not isinstance(sub_val, str) else sub_val
+        cust_val = _stripe_obj_get(data_obj, "customer")
+        cust_id = _stripe_obj_get(cust_val, "id") if not isinstance(cust_val, str) else cust_val
+        md = _stripe_obj_get(data_obj, "metadata") or {}
+        metadata_uid = _stripe_obj_get(md, "user_id")
+    elif event_type.startswith("customer.subscription."):
+        sub_id = _stripe_obj_get(data_obj, "id")
+        cust_val = _stripe_obj_get(data_obj, "customer")
+        cust_id = _stripe_obj_get(cust_val, "id") if not isinstance(cust_val, str) else cust_val
+        md = _stripe_obj_get(data_obj, "metadata") or {}
+        metadata_uid = _stripe_obj_get(md, "user_id")
+
+    # Retrieve fresh authoritative Subscription object from Stripe (prevents stale/out-of-order overwrites)
+    fresh_sub = None
+    if sub_id:
+        fresh_sub = client.v1.subscriptions.retrieve(sub_id)
+        sub_md = _stripe_obj_get(fresh_sub, "metadata") or {}
+        if not metadata_uid:
+            metadata_uid = _stripe_obj_get(sub_md, "user_id")
+        if not cust_id:
+            sc = _stripe_obj_get(fresh_sub, "customer")
+            cust_id = _stripe_obj_get(sc, "id") if not isinstance(sc, str) else sc
+
+    with user_db_conn() as conn:
+        # Re-check deduplication inside transaction
+        if conn.execute("SELECT 1 FROM stripe_webhook_events WHERE event_id = ?", (event_id,)).fetchone():
+            return {"received": True, "duplicate": True, "event_id": event_id}
+
+        uid = _find_user_id_for_stripe_event(
+            conn,
+            metadata_user_id=metadata_uid,
+            client_reference_id=client_ref_id,
+            customer_id=cust_id,
+            subscription_id=sub_id,
+        )
+        if uid is None:
+            # Record not ready yet (e.g. webhook arrived before checkout save completed) -> ask Stripe to retry
+            raise HTTPException(status_code=500, detail="Matching user record not ready; retry webhook.")
+
+        if fresh_sub is not None:
+            _apply_subscription_state_to_user(conn, uid, fresh_sub, customer_id=cust_id)
+        if session_id_for_op:
+            conn.execute(
+                "UPDATE stripe_checkout_operations SET status = 'completed', updated_at = ? WHERE stripe_session_id = ?",
+                (time.time(), session_id_for_op),
+            )
+        conn.execute(
+            "INSERT INTO stripe_webhook_events (event_id, event_type, processed_at) VALUES (?, ?, ?)",
+            (event_id, event_type, time.time()),
+        )
+
+    return {"received": True, "event_id": event_id, "event_type": event_type}
 
 
 @app.get("/api/health")
@@ -6041,6 +6699,12 @@ HTML_PAGE = """<!DOCTYPE html>
       const [askBusy, setAskBusy] = useState(false);
       const [askError, setAskError] = useState(null);
       const [askQuota, setAskQuota] = useState({ limit: 3, used: 0, remaining: 3, plan: 'FREE', unlimited: false });
+      const [billingModalOpen, setBillingModalOpen] = useState(false);
+      const [billingInterval, setBillingInterval] = useState('year');
+      const [billingStatus, setBillingStatus] = useState(null);
+      const [billingBusy, setBillingBusy] = useState(false);
+      const [billingError, setBillingError] = useState(null);
+      const [billingBanner, setBillingBanner] = useState(null);
       const askEndRef = useRef(null);
       const refreshAskQuota = useCallback(async () => {
         try {
@@ -6051,6 +6715,115 @@ HTML_PAGE = """<!DOCTYPE html>
           }
         } catch (_) {}
       }, []);
+      const refreshBillingStatus = useCallback(async (checkoutSessionId = null) => {
+        if (!currentUser) {
+          setBillingStatus(null);
+          return null;
+        }
+        try {
+          const qs = checkoutSessionId ? `?session_id=${encodeURIComponent(checkoutSessionId)}` : '';
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/billing/status${qs}`, {}, 12000);
+          if (r.ok) {
+            const data = await r.json();
+            setBillingStatus(data);
+            if (data && data.is_pro !== currentUser.is_pro) {
+              try {
+                const meRes = await fetchWithTimeout(`${API_BASE_URL}/api/auth/me`, {}, 8000);
+                if (meRes.ok) {
+                  const meData = await meRes.json();
+                  if (meData && meData.user) setCurrentUser(meData.user);
+                }
+              } catch (_) {}
+              refreshAskQuota();
+            }
+            return data;
+          }
+        } catch (_) {}
+        return null;
+      }, [currentUser, refreshAskQuota]);
+      const startProCheckout = useCallback(async (interval = 'month') => {
+        setBillingError(null);
+        if (!currentUser) {
+          setBillingModalOpen(false);
+          openAuthModal('signup');
+          return;
+        }
+        setBillingBusy(true);
+        try {
+          const reqKey = `web-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/billing/checkout`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ interval, client_request_key: reqKey }),
+          }, 15000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.url) {
+            setBillingError(data.detail || 'Could not start Stripe Checkout. Please try again.');
+            return;
+          }
+          window.location.assign(data.url);
+        } catch (_) {
+          setBillingError('Network error starting Stripe Checkout. Please try again.');
+        } finally {
+          setBillingBusy(false);
+        }
+      }, [currentUser]);
+      const openBillingPortal = useCallback(async () => {
+        setBillingError(null);
+        if (!currentUser) {
+          openAuthModal('login');
+          return;
+        }
+        setBillingBusy(true);
+        try {
+          const r = await fetchWithTimeout(`${API_BASE_URL}/api/billing/portal`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+          }, 15000);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.url) {
+            setBillingError(data.detail || 'Could not open Stripe Customer Portal.');
+            return;
+          }
+          window.location.assign(data.url);
+        } catch (_) {
+          setBillingError('Network error opening Billing Portal. Please try again.');
+        } finally {
+          setBillingBusy(false);
+        }
+      }, [currentUser]);
+      useEffect(() => {
+        if (!currentUser) {
+          setBillingStatus(null);
+          return;
+        }
+        const params = new URLSearchParams(window.location.search || '');
+        const bState = params.get('billing');
+        const sessId = params.get('session_id');
+        if (bState) {
+          (async () => {
+            const st = await refreshBillingStatus(bState === 'success' ? sessId : null);
+            if (bState === 'success') {
+              if (st && st.is_pro) {
+                setBillingBanner({ type: 'ok', text: 'AuditMAL Pro is now active on your account.' });
+              } else {
+                setBillingBanner({ type: 'info', text: 'Checkout received — confirming your Pro subscription with Stripe.' });
+              }
+            } else if (bState === 'canceled') {
+              setBillingBanner({ type: 'info', text: 'Checkout canceled. No charge was made.' });
+            } else if (bState === 'portal_return') {
+              setBillingBanner({ type: 'info', text: 'Billing settings synced from Stripe Customer Portal.' });
+            }
+            params.delete('billing');
+            params.delete('session_id');
+            const cleanQs = params.toString();
+            const cleanUrl = `${window.location.pathname}${cleanQs ? `?${cleanQs}` : ''}${window.location.hash || ''}`;
+            window.history.replaceState({}, '', cleanUrl);
+          })();
+        } else {
+          refreshBillingStatus();
+        }
+      }, [currentUser, refreshBillingStatus]);
       useEffect(() => {
         refreshAskQuota();
       }, [currentUser, refreshAskQuota]);
@@ -7041,6 +7814,13 @@ HTML_PAGE = """<!DOCTYPE html>
                   <span className="font-tabular text-[11px] text-[#D4AF37]/80">{currentUser ? (portfolioData.summary?.count || 0) : '🔒'}</span>
                 </button>
 
+                <button
+                  onClick={() => { setBillingError(null); setBillingModalOpen(true); }}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#F3DC8B] hover:text-white border-b border-transparent hover:border-[#D4AF37] pb-0.5 transition-colors whitespace-nowrap"
+                >
+                  <span>{currentUser && currentUser.is_pro ? 'Pro' : 'Upgrade'}</span>
+                </button>
+
                 <span className="hidden sm:block h-4 w-px bg-emerald-900/70" aria-hidden="true" />
 
                 <div ref={accountRef} className="relative">
@@ -7071,8 +7851,8 @@ HTML_PAGE = """<!DOCTYPE html>
                             <div className="flex items-center justify-between gap-2">
                               <div className="text-[10px] font-tabular uppercase tracking-wider text-emerald-200/55">Signed In Vault</div>
                               {(currentUser.is_admin || currentUser.is_pro) && (
-                                <span className="text-[9px] font-tabular uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/55">
-                                  {currentUser.is_admin ? 'ADMIN • PRO' : 'PRO LIFETIME'}
+                                <span className="text-[9px] font-tabular uppercase tracking-wider px-2 py-0.5 rounded bg-[#D4AF37]/20 text-[#F3DC8B] border border-[#D4AF37]/55">
+                                  {currentUser.is_admin ? 'ADMIN • PRO' : (currentUser.plan_tier === 'PRO_LIFETIME' || currentUser.plan_tier === 'LIFETIME' ? 'PRO LIFETIME' : 'PRO')}
                                 </span>
                               )}
                             </div>
@@ -7138,6 +7918,21 @@ HTML_PAGE = """<!DOCTYPE html>
                           <button onClick={() => { setAccountMenuOpen(false); setPortfolioOpen(true); }} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100 flex items-center justify-between">
                             <span>Open Portfolio Vault</span>
                             <span className="font-tabular text-[10px] text-[#E9CE73]">{portfolioData.summary?.count || 0}</span>
+                          </button>
+                          <button
+                            onClick={() => {
+                              setAccountMenuOpen(false);
+                              setBillingError(null);
+                              if (billingStatus && billingStatus.has_stripe_customer && !billingStatus.is_lifetime) {
+                                openBillingPortal();
+                              } else {
+                                setBillingModalOpen(true);
+                              }
+                            }}
+                            className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-[#F3DC8B] flex items-center justify-between"
+                          >
+                            <span>{billingStatus && billingStatus.has_stripe_customer && !billingStatus.is_lifetime ? 'Manage Billing' : (currentUser.is_pro ? 'Pro Plan Status' : 'Upgrade to Pro')}</span>
+                            <span className="font-tabular text-[10px] text-emerald-300/80">{currentUser.is_pro ? 'ACTIVE' : 'CA$8.99+'}</span>
                           </button>
                           <button onClick={handleLogout} className="w-full px-4 py-2.5 text-left hover:bg-[#064E3B]/40 text-emerald-100/90">
                             Sign Out
@@ -7354,6 +8149,145 @@ HTML_PAGE = """<!DOCTYPE html>
                 )}
                 </>
                 )}
+              </div>
+            </div>
+          )}
+
+          {billingBanner && (
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-3">
+              <div className={`flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg border text-xs ${billingBanner.type === 'ok' ? 'bg-emerald-950/70 border-emerald-600/50 text-emerald-100' : 'bg-[#0F1612] border-[#D4AF37]/45 text-[#F3DC8B]'}`}>
+                <span>{billingBanner.text}</span>
+                <button type="button" onClick={() => setBillingBanner(null)} className="text-emerald-200/70 hover:text-white underline text-[11px]">Dismiss</button>
+              </div>
+            </div>
+          )}
+
+          {billingModalOpen && (
+            <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4" onClick={() => !billingBusy && setBillingModalOpen(false)}>
+              <div className="anim-fade w-full max-w-lg bg-[#0B110E] border border-[#D4AF37]/40 rounded-lg overflow-hidden" onClick={(e) => e.stopPropagation()}>
+                <div className="px-6 pt-6 pb-4 border-b border-emerald-900/60 flex items-start justify-between gap-4">
+                  <div>
+                    <div className="text-[10px] font-tabular uppercase tracking-[0.18em] text-[#E9CE73]">AuditMAL Pro Billing</div>
+                    <h2 className="font-luxury text-2xl font-bold text-[#F7F2E2] mt-1">
+                      {currentUser && currentUser.is_pro ? 'Your Pro Subscription' : 'Upgrade to AuditMAL Pro'}
+                    </h2>
+                    <p className="text-xs text-emerald-200/65 mt-1">
+                      Unlimited Ask AuditMAL AI briefs, full SEC 10-K/20-F audit trails, and priority portfolio monitoring.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={billingBusy}
+                    onClick={() => setBillingModalOpen(false)}
+                    className="px-3 py-1.5 rounded bg-[#080B09] border border-emerald-900/70 text-[#D4AF37] font-bold text-xs disabled:opacity-50"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="p-6 space-y-5 text-xs">
+                  {billingStatus && billingStatus.subscription_status === 'past_due' && (
+                    <div className="px-3.5 py-2.5 rounded bg-amber-950/50 border border-amber-500/45 text-amber-200 flex items-center justify-between gap-3">
+                      <span>Your last payment failed. Update your payment method to avoid interruption.</span>
+                      <button type="button" onClick={openBillingPortal} disabled={billingBusy} className="underline text-[#F3DC8B] font-semibold shrink-0">
+                        Update Card
+                      </button>
+                    </div>
+                  )}
+
+                  {currentUser && currentUser.is_pro ? (
+                    <div className="space-y-4">
+                      <div className="p-4 rounded bg-[#080B09] border border-emerald-900/70 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-emerald-200/65 uppercase tracking-wider text-[10px] font-tabular">Current Plan</span>
+                          <span className="font-tabular font-semibold text-[#F3DC8B]">
+                            {billingStatus && billingStatus.is_lifetime ? 'PRO LIFETIME' : `PRO (${billingStatus && billingStatus.subscription_interval === 'year' ? 'Annual' : 'Monthly'})`}
+                          </span>
+                        </div>
+                        {billingStatus && billingStatus.subscription_status && (
+                          <div className="flex items-center justify-between">
+                            <span className="text-emerald-200/65">Status</span>
+                            <span className="font-tabular uppercase text-emerald-300">{billingStatus.subscription_status}{billingStatus.cancel_at_period_end ? ' (cancels at period end)' : ''}</span>
+                          </div>
+                        )}
+                        {billingStatus && billingStatus.current_period_end && (
+                          <div className="flex items-center justify-between">
+                            <span className="text-emerald-200/65">{billingStatus.cancel_at_period_end ? 'Access Until' : 'Next Renewal'}</span>
+                            <span className="font-tabular text-emerald-100">{new Date(billingStatus.current_period_end * 1000).toLocaleDateString()}</span>
+                          </div>
+                        )}
+                      </div>
+                      {billingStatus && billingStatus.has_stripe_customer && !billingStatus.is_lifetime && (
+                        <button
+                          type="button"
+                          disabled={billingBusy}
+                          onClick={openBillingPortal}
+                          className="w-full py-2.5 px-4 rounded bg-[#064E3B] hover:bg-[#047857] border border-[#D4AF37]/50 text-[#F7F2E2] font-semibold text-sm transition-colors disabled:opacity-50"
+                        >
+                          {billingBusy ? 'Opening Stripe Portal...' : 'Manage Subscription & Invoices'}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-6 border-b border-emerald-900/60">
+                        <button
+                          type="button"
+                          onClick={() => setBillingInterval('year')}
+                          className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors ${billingInterval === 'year' ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-emerald-100/60 hover:text-emerald-100'}`}
+                        >
+                          Annual — CA$79.99/yr (Save 26%)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBillingInterval('month')}
+                          className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors ${billingInterval === 'month' ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-emerald-100/60 hover:text-emerald-100'}`}
+                        >
+                          Monthly — CA$8.99/mo
+                        </button>
+                      </div>
+
+                      <div className="p-4 rounded bg-[#080B09] border border-emerald-900/70 space-y-3">
+                        <div className="flex items-baseline justify-between">
+                          <div>
+                            <div className="text-sm font-semibold text-[#F7F2E2]">
+                              {billingInterval === 'year' ? 'AuditMAL Pro Annual' : 'AuditMAL Pro Monthly'}
+                            </div>
+                            <div className="text-[11px] text-emerald-200/60 mt-0.5">
+                              {billingInterval === 'year' ? 'Billed yearly in CAD · Equivalent to CA$6.67/mo' : 'Billed monthly in CAD · Cancel anytime'}
+                            </div>
+                          </div>
+                          <div className="text-right font-tabular">
+                            <span className="text-2xl font-bold text-[#F3DC8B]">{billingInterval === 'year' ? 'CA$79.99' : 'CA$8.99'}</span>
+                            <span className="text-emerald-200/60 text-[11px]">{billingInterval === 'year' ? '/yr' : '/mo'}</span>
+                          </div>
+                        </div>
+                        <ul className="space-y-1.5 text-emerald-100/80 border-t border-emerald-900/50 pt-3">
+                          <li>• Unlimited Ask AuditMAL AI Shariah &amp; Ethics research briefs</li>
+                          <li>• Full Tier 1–3 screening audits with SEC 10-K/20-F citations</li>
+                          <li>• Self-serve plan switching, invoices &amp; cancellation via Stripe Portal</li>
+                        </ul>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={billingBusy}
+                        onClick={() => startProCheckout(billingInterval)}
+                        className="w-full py-2.5 px-4 rounded bg-[#064E3B] hover:bg-[#047857] border border-[#D4AF37]/50 text-[#F7F2E2] font-semibold text-sm transition-colors disabled:opacity-50"
+                      >
+                        {billingBusy
+                          ? 'Redirecting to Stripe Checkout...'
+                          : (currentUser ? `Continue to Checkout (${billingInterval === 'year' ? 'CA$79.99/yr' : 'CA$8.99/mo'})` : 'Create Account to Subscribe')}
+                      </button>
+                    </>
+                  )}
+
+                  {billingError && (
+                    <div className="px-3 py-2 rounded bg-red-950/60 border border-red-500/45 text-red-200 text-xs">
+                      {billingError}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}
