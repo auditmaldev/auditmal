@@ -5099,9 +5099,25 @@ HTML_PAGE = """<!DOCTYPE html>
       100% { transform: translateX(220%); }
     }
     @keyframes shimmerWave {
-      0% { opacity: 0.45; }
-      50% { opacity: 0.85; }
-      100% { opacity: 0.45; }
+      0% { background-position: 180% 50%; opacity: 0.72; }
+      50% { background-position: 0% 50%; opacity: 1; }
+      100% { background-position: -180% 50%; opacity: 0.72; }
+    }
+    @keyframes shimmerTextSweep {
+      0% { background-position: 200% center; }
+      100% { background-position: -200% center; }
+    }
+    @keyframes swapInLeft {
+      0% { opacity: 0; transform: translateX(-10px); filter: blur(1.5px); }
+      100% { opacity: 1; transform: translateX(0); filter: blur(0); }
+    }
+    @keyframes swapInRight {
+      0% { opacity: 0; transform: translateX(10px); filter: blur(1.5px); }
+      100% { opacity: 1; transform: translateX(0); filter: blur(0); }
+    }
+    @keyframes swapInUp {
+      0% { opacity: 0; transform: translateY(6px); filter: blur(1px); }
+      100% { opacity: 1; transform: translateY(0); filter: blur(0); }
     }
     .top-progress-track {
       position: fixed; top: 0; left: 0; right: 0; height: 2px; z-index: 9999;
@@ -5124,9 +5140,91 @@ HTML_PAGE = """<!DOCTYPE html>
       border-top-color: var(--gold-bright);
       animation: auditSpin 0.8s linear infinite;
     }
-    .shimmer-line {
-      background: var(--bg-elevated);
-      animation: shimmerWave 1.5s ease-in-out infinite;
+    .shimmer-line, .shimmer-organic {
+      background-color: #0E1F17;
+      background-image: linear-gradient(
+        108deg,
+        #0E1F17 0%,
+        #163125 32%,
+        rgba(212, 175, 55, 0.16) 48%,
+        #1B3B2C 56%,
+        #0E1F17 100%
+      );
+      background-size: 260% 100%;
+      animation: shimmerWave 2.1s cubic-bezier(0.42, 0, 0.28, 1) infinite;
+    }
+    .shimmer-delay-1 { animation-delay: 140ms; }
+    .shimmer-delay-2 { animation-delay: 280ms; }
+    .shimmer-delay-3 { animation-delay: 420ms; }
+    .shimmer-text-gold {
+      background-image: linear-gradient(
+        100deg,
+        #C8A24A 0%,
+        #E6CA7A 28%,
+        #FFF7DB 48%,
+        #D4AF37 66%,
+        #C8A24A 100%
+      );
+      background-size: 240% auto;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: shimmerTextSweep 4.8s linear infinite;
+    }
+    .shimmer-text-loading {
+      background-image: linear-gradient(
+        95deg,
+        #9E8032 0%,
+        #F3DC8B 40%,
+        #FFF9E6 50%,
+        #D4AF37 62%,
+        #9E8032 100%
+      );
+      background-size: 220% auto;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: shimmerTextSweep 2.2s ease-in-out infinite;
+    }
+    .tilt-3d {
+      transform: perspective(920px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) translateZ(0);
+      transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, background-color 180ms ease;
+      transform-style: preserve-3d;
+      will-change: transform;
+    }
+    .tilt-3d.tilt-active {
+      transition: transform 90ms linear, border-color 180ms ease, background-color 180ms ease;
+    }
+    .tab-underline-item {
+      position: relative;
+      transition: color 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .tab-underline-item::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -2px;
+      height: 2px;
+      background: currentColor;
+      transform: scaleX(0);
+      transform-origin: center;
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .tab-underline-item[data-active="true"]::after {
+      transform: scaleX(1);
+      opacity: 1;
+    }
+    .swap-in-left { animation: swapInLeft 250ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .swap-in-right { animation: swapInRight 250ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .swap-in-up { animation: swapInUp 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+    @media (prefers-reduced-motion: reduce) {
+      .tilt-3d { transform: none !important; transition: none !important; }
+      .shimmer-text-gold, .shimmer-text-loading { animation: none !important; color: var(--gold-bright) !important; background-image: none !important; }
+      .shimmer-line, .shimmer-organic { animation: none !important; }
+      .swap-in-left, .swap-in-right, .swap-in-up { animation: none !important; }
     }
     ::-webkit-scrollbar { width: 8px; height: 8px; }
     ::-webkit-scrollbar-track { background: var(--bg-canvas); }
@@ -6191,9 +6289,11 @@ HTML_PAGE = """<!DOCTYPE html>
             <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0">
               <h3 className="font-luxury text-xl sm:text-2xl font-bold text-[#F7F2E2] flex items-center gap-2.5">
                 <UiIcon name="layers" className="w-5 h-5 text-[#D4AF37]" />
-                <span>{mode === 'compliant' ? 'Compliant Stock Market Map' : 'Standard Market Block Map'}</span>
+                <span key={`hm-title-${mode}`} className={mode === 'compliant' ? 'swap-in-right' : 'swap-in-left'}>
+                  {mode === 'compliant' ? 'Compliant Stock Market Map' : 'Standard Market Block Map'}
+                </span>
               </h3>
-              <span className="font-tabular text-[11px] font-semibold px-2.5 py-0.5 rounded-[5px] bg-[#070D0A] border border-[#D4AF37]/45 text-[#F3DC8B] uppercase tracking-wider">
+              <span key={`hm-badge-${mode}-${policyMode}`} className={`font-tabular text-[11px] font-semibold px-2.5 py-0.5 rounded-[5px] bg-[#070D0A] border border-[#D4AF37]/45 text-[#F3DC8B] uppercase tracking-wider ${mode === 'compliant' ? 'swap-in-right' : 'swap-in-left'}`}>
                 {mode === 'compliant' ? `${policyMode} COMPLIANT` : 'S&P / NASDAQ LEADERS'}
               </span>
             </div>
@@ -6210,20 +6310,31 @@ HTML_PAGE = """<!DOCTYPE html>
               <div className="flex items-center gap-5 border-b border-[#1D3B2C] text-xs font-semibold">
                 <button
                   onClick={() => onModeChange('standard')}
-                  className={`pb-2 -mb-px border-b-2 transition-colors min-h-[36px] ${mode === 'standard' ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
+                  data-active={mode === 'standard'}
+                  className={`tab-underline-item pb-2 -mb-px border-b-2 min-h-[36px] ${mode === 'standard' ? 'border-transparent text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
                 >Standard Block Map</button>
                 <button
                   onClick={() => onModeChange('compliant')}
-                  className={`pb-2 -mb-px border-b-2 transition-colors min-h-[36px] ${mode === 'compliant' ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
+                  data-active={mode === 'compliant'}
+                  className={`tab-underline-item pb-2 -mb-px border-b-2 min-h-[36px] ${mode === 'compliant' ? 'border-transparent text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
                 >Compliant Stock Map</button>
               </div>
             </div>
           </div>
 
-          <div className="relative w-full h-[340px] sm:h-[440px] lg:h-[520px] 2xl:h-[580px] rounded-lg overflow-hidden bg-[#070D0A] border border-[#1D3B2C]">
+          <div key={`hm-body-${mode}`} className={`relative w-full h-[340px] sm:h-[440px] lg:h-[520px] 2xl:h-[580px] rounded-lg overflow-hidden bg-[#070D0A] border border-[#1D3B2C] ${mode === 'compliant' ? 'swap-in-right' : 'swap-in-left'}`}>
             {loading ? (
-              <div className="absolute inset-0 flex items-center justify-center text-sm text-[#869D90] font-tabular">
-                Building live {mode === 'compliant' ? 'Shariah-compliant' : 'market'} block map...
+              <div className="absolute inset-0 p-3 grid grid-cols-12 grid-rows-6 gap-2">
+                <div className="col-span-5 row-span-4 rounded-[6px] shimmer-organic" />
+                <div className="col-span-4 row-span-3 rounded-[6px] shimmer-organic shimmer-delay-1" />
+                <div className="col-span-3 row-span-3 rounded-[6px] shimmer-organic shimmer-delay-2" />
+                <div className="col-span-7 row-span-3 rounded-[6px] shimmer-organic shimmer-delay-2" />
+                <div className="col-span-5 row-span-2 rounded-[6px] shimmer-organic shimmer-delay-3" />
+                <div className="absolute inset-0 flex items-center justify-center bg-[#040706]/45">
+                  <span className="shimmer-text-loading text-xs sm:text-sm font-tabular font-semibold uppercase tracking-widest px-4 py-2 rounded-lg bg-[#0C1813]/90 border border-[#D4AF37]/40">
+                    Building live {mode === 'compliant' ? 'Shariah-compliant' : 'market'} block map...
+                  </span>
+                </div>
               </div>
             ) : sectorRects.length === 0 ? (
               <div className="absolute inset-0 flex items-center justify-center text-sm text-[#869D90]">
@@ -6430,7 +6541,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div ref={rootRef} className="relative overflow-x-clip">
           {/* 1. FULL-VIEWPORT ARCHITECTURAL EDITORIAL HERO */}
           <section className="relative min-h-[72vh] flex flex-col items-center justify-center text-center px-3 sm:px-4 py-8 sm:py-16 max-w-5xl mx-auto">
-            <div className="manuscript-frame w-full p-5 sm:p-12 lg:p-16 relative overflow-hidden">
+            <div data-tilt="2.2" className="manuscript-frame tilt-3d w-full p-5 sm:p-12 lg:p-16 relative overflow-hidden">
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-[0.045]">
                 <RubElHizbBrandMark size={380} />
               </div>
@@ -6442,7 +6553,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
                 <h1 className="font-luxury text-3xl sm:text-5xl lg:text-[4.5rem] font-bold text-[#F7F2E2] tracking-tight leading-[1.08]">
                   Beyond the Green Checkmark.
-                  <span className="gold-text-grad block mt-2">Know What You Actually Own.</span>
+                  <span className="shimmer-text-gold block mt-2">Know What You Actually Own.</span>
                 </h1>
                 <p className="text-sm sm:text-lg text-[#CBD7D0] max-w-2xl mx-auto leading-relaxed">
                   Mainstream halal screeners stop at debt and interest ratios. AuditMAL audits every stock across financial purity, balance-sheet Riba, and real-world military, PAC, and geopolitical receipts.
@@ -6497,14 +6608,16 @@ HTML_PAGE = """<!DOCTYPE html>
                   <button
                     type="button"
                     onClick={() => setDemoStock('AMD')}
-                    className={`pb-2.5 -mb-px border-b-2 font-tabular font-semibold transition-colors ${!isMsft ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
+                    data-active={!isMsft}
+                    className={`tab-underline-item pb-2.5 -mb-px border-b-2 font-tabular font-semibold ${!isMsft ? 'border-transparent text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
                   >
                     AMD • Strict Pass
                   </button>
                   <button
                     type="button"
                     onClick={() => setDemoStock('MSFT')}
-                    className={`pb-2.5 -mb-px border-b-2 font-tabular font-semibold transition-colors ${isMsft ? 'border-[#EF4444] text-[#FCA5A5]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
+                    data-active={isMsft}
+                    className={`tab-underline-item pb-2.5 -mb-px border-b-2 font-tabular font-semibold ${isMsft ? 'border-transparent text-[#FCA5A5]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
                   >
                     MSFT • Tier 3 Flag
                   </button>
@@ -6526,7 +6639,7 @@ HTML_PAGE = """<!DOCTYPE html>
                       style={{ transition: 'stroke-dashoffset 0.14s linear, stroke 0.4s ease' }}
                     />
                   </svg>
-                  <div className="absolute inset-0 flex flex-col items-center justify-center">
+                  <div key={`demo-gauge-${demoStock}`} className={`absolute inset-0 flex flex-col items-center justify-center ${isMsft ? 'swap-in-right' : 'swap-in-left'}`}>
                     <span className="font-tabular text-[11px] uppercase tracking-[0.22em] text-[#869D90]">{demoStock}</span>
                     <span className={`font-tabular text-5xl sm:text-6xl font-bold tracking-tight transition-colors duration-300 ${hardGateTriggered ? 'text-[#FCA5A5]' : 'text-[#F7F2E2]'}`}>
                       {displayScore.toFixed(1)}
@@ -6535,7 +6648,7 @@ HTML_PAGE = """<!DOCTYPE html>
                   </div>
                 </div>
 
-                <div className={`font-tabular text-[11px] uppercase tracking-[0.18em] font-semibold transition-colors duration-300 ${hardGateTriggered ? 'text-[#FCA5A5]' : p3 > 0.65 ? 'text-[#6EE7B7]' : 'text-[#F3DC8B]'}`}>
+                <div key={`demo-status-${demoStock}-${statusLabel}`} className={`font-tabular text-[11px] uppercase tracking-[0.18em] font-semibold swap-in-up ${hardGateTriggered ? 'text-[#FCA5A5]' : p3 > 0.65 ? 'text-[#6EE7B7]' : 'text-[#F3DC8B]'}`}>
                   {statusLabel}
                 </div>
 
@@ -6773,6 +6886,41 @@ HTML_PAGE = """<!DOCTYPE html>
       const [portfolioData, setPortfolioData] = useState({ holdings: [], summary: { count: 0, total_value: 0, total_cost: 0, total_pnl: 0, total_pnl_pct: 0, compliant_weight_pct: 0, total_dividends_received: 0, total_tathir_due: 0 } });
       const [pfTicker, setPfTicker] = useState('');
       const [pfShares, setPfShares] = useState('');
+
+      useEffect(() => {
+        if (typeof window === 'undefined' || !window.matchMedia) return;
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+        let activeEl = null;
+        const resetEl = (el) => {
+          if (!el) return;
+          el.classList.remove('tilt-active');
+          el.style.setProperty('--rx', '0deg');
+          el.style.setProperty('--ry', '0deg');
+        };
+        const onMove = (e) => {
+          const el = e.target && e.target.closest ? e.target.closest('[data-tilt]') : null;
+          if (activeEl && activeEl !== el) resetEl(activeEl);
+          activeEl = el;
+          if (!el) return;
+          const rect = el.getBoundingClientRect();
+          if (!rect.width || !rect.height) return;
+          const maxDeg = parseFloat(el.getAttribute('data-tilt')) || 4;
+          const px = (e.clientX - rect.left) / rect.width - 0.5;
+          const py = (e.clientY - rect.top) / rect.height - 0.5;
+          el.classList.add('tilt-active');
+          el.style.setProperty('--rx', `${(-py * maxDeg * 2).toFixed(2)}deg`);
+          el.style.setProperty('--ry', `${(px * maxDeg * 2).toFixed(2)}deg`);
+        };
+        const onLeave = () => { resetEl(activeEl); activeEl = null; };
+        document.addEventListener('mousemove', onMove, { passive: true });
+        document.addEventListener('mouseleave', onLeave, { passive: true });
+        return () => {
+          document.removeEventListener('mousemove', onMove);
+          document.removeEventListener('mouseleave', onLeave);
+          resetEl(activeEl);
+        };
+      }, []);
       const [pfAvgCost, setPfAvgCost] = useState('');
       const [pfDividends, setPfDividends] = useState('0');
       const [pfBusy, setPfBusy] = useState(false);
@@ -7859,13 +8007,15 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div className="hidden md:flex items-center gap-4 h-16 text-xs font-medium">
                   <button
                     onClick={() => setPolicyMode('STRICT')}
-                    className={`h-full inline-flex items-center border-b-2 transition-colors ${policyMode === 'STRICT' ? 'border-[#D4AF37] text-[#F3DC8B] font-semibold' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
+                    data-active={policyMode === 'STRICT'}
+                    className={`tab-underline-item h-full inline-flex items-center border-b-2 ${policyMode === 'STRICT' ? 'border-transparent text-[#F3DC8B] font-semibold' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
                   >
                     Strict
                   </button>
                   <button
                     onClick={() => setPolicyMode('STANDARD')}
-                    className={`h-full inline-flex items-center border-b-2 transition-colors ${policyMode === 'STANDARD' ? 'border-[#D4AF37] text-[#F3DC8B] font-semibold' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
+                    data-active={policyMode === 'STANDARD'}
+                    className={`tab-underline-item h-full inline-flex items-center border-b-2 ${policyMode === 'STANDARD' ? 'border-transparent text-[#F3DC8B] font-semibold' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
                   >
                     Standard
                   </button>
@@ -8444,7 +8594,7 @@ HTML_PAGE = """<!DOCTYPE html>
             <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-3 sm:p-4" onClick={() => !authBusy && setAuthModalOpen(false)}>
               <div className="anim-fade w-full max-w-md bg-[#0C1813] border border-[#D4AF37]/45 rounded-xl overflow-hidden shadow-2xl" onClick={(e) => e.stopPropagation()}>
                 <div className="px-5 sm:px-6 pt-5 sm:pt-6 pb-4 border-b border-[#1D3B2C] flex items-start justify-between gap-4">
-                  <div>
+                  <div key={`auth-head-${authMode}`} className={authMode === 'signup' ? 'swap-in-right' : 'swap-in-left'}>
                     <div className="text-[10px] font-tabular uppercase tracking-[0.18em] text-[#D4AF37]">AuditMAL Security Vault</div>
                     <h2 className="font-luxury text-2xl font-bold text-[#F7F2E2] mt-1">
                       {authMode === 'signup' ? 'Create Your Account' : 'Sign In to AuditMAL'}
@@ -8470,14 +8620,16 @@ HTML_PAGE = """<!DOCTYPE html>
                     <button
                       type="button"
                       onClick={() => { setAuthMode('login'); setAuthError(null); }}
-                      className={`pb-2.5 -mb-px border-b-2 transition-colors ${authMode === 'login' ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
+                      data-active={authMode === 'login'}
+                      className={`tab-underline-item pb-2.5 -mb-px border-b-2 ${authMode === 'login' ? 'border-transparent text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
                     >
                       Sign In
                     </button>
                     <button
                       type="button"
                       onClick={() => { setAuthMode('signup'); setAuthError(null); }}
-                      className={`pb-2.5 -mb-px border-b-2 transition-colors ${authMode === 'signup' ? 'border-[#D4AF37] text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
+                      data-active={authMode === 'signup'}
+                      className={`tab-underline-item pb-2.5 -mb-px border-b-2 ${authMode === 'signup' ? 'border-transparent text-[#F3DC8B]' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}
                     >
                       Create Account
                     </button>
@@ -8919,23 +9071,23 @@ HTML_PAGE = """<!DOCTYPE html>
                       </div>
                     </div>
 
-                    <div onDoubleClick={() => setExpandedTile('standards')} title="Double-click to expand Three-Tier Whitepaper thresholds" className="rounded-xl bg-[#11231B] border border-[#1D3B2C] p-4 sm:p-5 h-full flex flex-col justify-between gap-4 tile-hover cursor-zoom-in min-w-0">
+                    <div data-tilt="3" onDoubleClick={() => setExpandedTile('standards')} title="Double-click to expand Three-Tier Whitepaper thresholds" className="rounded-xl bg-[#11231B] border border-[#1D3B2C] p-4 sm:p-5 h-full flex flex-col justify-between gap-4 tile-hover tilt-3d cursor-zoom-in min-w-0">
                       <div className="flex items-center justify-between border-b border-[#1D3B2C] pb-3">
                         <span className="text-[11px] font-tabular uppercase tracking-[0.16em] text-[#F3DC8B] font-semibold">Three-Tier Standards</span>
-                        <span className="text-[10px] font-tabular px-2 py-0.5 rounded-[5px] bg-[#0B3323] text-[#6EE7B7] border border-[#34D399]/45 font-semibold uppercase tracking-wider">{policyMode}</span>
+                        <span key={`pol-badge-${policyMode}`} className={`text-[10px] font-tabular px-2 py-0.5 rounded-[5px] bg-[#0B3323] text-[#6EE7B7] border border-[#34D399]/45 font-semibold uppercase tracking-wider ${policyMode === 'STANDARD' ? 'swap-in-right' : 'swap-in-left'}`}>{policyMode}</span>
                       </div>
                       <div className="grid grid-cols-3 gap-2.5 text-center font-tabular items-stretch">
-                        <div className="rounded-lg bg-[#070D0A] border border-[#1D3B2C] border-t-2 border-t-[#10B981] p-3 h-full flex flex-col items-center justify-center tile-hover">
+                        <div data-tilt="5" className="rounded-lg bg-[#070D0A] border border-[#1D3B2C] border-t-2 border-t-[#10B981] p-3 h-full flex flex-col items-center justify-center tile-hover tilt-3d">
                           <UiIcon name="shield-check" className="w-4 h-4 text-[#34D399] mb-1.5" />
                           <span className="text-xs font-sans font-semibold text-[#CBD7D0] block">Purity</span>
                           <strong className="text-base text-[#6EE7B7] block mt-0.5">&lt;5%</strong>
                         </div>
-                        <div className="rounded-lg bg-[#070D0A] border border-[#1D3B2C] border-t-2 border-t-[#10B981] p-3 h-full flex flex-col items-center justify-center tile-hover">
+                        <div data-tilt="5" className="rounded-lg bg-[#070D0A] border border-[#1D3B2C] border-t-2 border-t-[#10B981] p-3 h-full flex flex-col items-center justify-center tile-hover tilt-3d">
                           <UiIcon name="scale" className="w-4 h-4 text-[#34D399] mb-1.5" />
                           <span className="text-xs font-sans font-semibold text-[#CBD7D0] block">Riba Cap</span>
                           <strong className="text-base text-[#6EE7B7] block mt-0.5">&lt;30%</strong>
                         </div>
-                        <div className="rounded-lg bg-[#070D0A] border border-[#1D3B2C] border-t-2 border-t-[#D4AF37] p-3 h-full flex flex-col items-center justify-center tile-hover">
+                        <div data-tilt="5" className="rounded-lg bg-[#070D0A] border border-[#1D3B2C] border-t-2 border-t-[#D4AF37] p-3 h-full flex flex-col items-center justify-center tile-hover tilt-3d">
                           <UiIcon name="globe" className="w-4 h-4 text-[#D4AF37] mb-1.5" />
                           <span className="text-xs font-sans font-semibold text-[#F3DC8B] block">Ethics</span>
                           <strong className="text-base text-[#F3DC8B] block mt-0.5">&lt;1% DoD</strong>
@@ -8970,7 +9122,29 @@ HTML_PAGE = """<!DOCTYPE html>
                     </div>
                   </div>
                   {approvedLoading ? (
-                    <div className="py-10 text-center text-sm text-[#869D90]">Auditing approved stocks with live market data...</div>
+                    <div className="mt-4 p-3 rounded-xl bg-[#060B09] border border-[#1D3B2C] space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                        {[0, 1, 2, 3].map((i) => (
+                          <div key={i} className="h-44 p-4 rounded-xl bg-[#0E1E17] border border-[#1D3B2C] flex flex-col justify-between">
+                            <div className="space-y-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className={`shimmer-line h-5 w-20 rounded-[5px] shimmer-delay-${i}`} />
+                                <div className={`shimmer-line h-5 w-14 rounded-[5px] shimmer-delay-${i}`} />
+                              </div>
+                              <div className={`shimmer-line h-4 w-3/4 rounded-[4px] shimmer-delay-${i}`} />
+                              <div className={`shimmer-line h-3 w-1/2 rounded-[4px] shimmer-delay-${i}`} />
+                            </div>
+                            <div className="pt-3 border-t border-[#1D3B2C] flex items-center justify-between">
+                              <div className={`shimmer-line h-5 w-16 rounded-[4px] shimmer-delay-${i}`} />
+                              <div className={`shimmer-line h-5 w-12 rounded-[5px] shimmer-delay-${i}`} />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="text-center text-xs font-tabular uppercase tracking-widest">
+                        <span className="shimmer-text-loading">Auditing approved stocks with live market data...</span>
+                      </div>
+                    </div>
                   ) : approvedStocks.length === 0 ? (
                     <div className="py-8 text-center text-sm text-[#869D90]">No compliant stocks loaded yet. Use ⌘K search above to screen any ticker.</div>
                   ) : (
@@ -8979,8 +9153,9 @@ HTML_PAGE = """<!DOCTYPE html>
                         {[...approvedStocks, ...approvedStocks].map((s, idx) => (
                           <button
                             key={`${s.ticker}-${idx}`}
+                            data-tilt="4.5"
                             onClick={() => handleSelectTicker(s.ticker)}
-                            className="h-full w-[250px] sm:w-[290px] shrink-0 p-4 rounded-xl text-left bg-[#0E1E17] hover:bg-[#162E23] border border-[#1D3B2C] hover:border-[#D4AF37]/60 transition-colors group flex flex-col justify-between"
+                            className="tilt-3d h-full w-[250px] sm:w-[290px] shrink-0 p-4 rounded-xl text-left bg-[#0E1E17] hover:bg-[#162E23] border border-[#1D3B2C] hover:border-[#D4AF37]/60 group flex flex-col justify-between"
                           >
                             <div className="w-full space-y-2">
                               <div className="flex items-center justify-between gap-2">
@@ -9079,9 +9254,13 @@ HTML_PAGE = """<!DOCTYPE html>
                         </div>
                         <div className="relative">
                           {((isLoading && !isReauditing) || chartLoading) && (
-                            <div className="absolute inset-0 z-20 rounded-lg bg-[#040706]/85 flex flex-col items-center justify-center gap-2.5 anim-fade">
+                            <div className="absolute inset-0 z-20 rounded-lg bg-[#040706]/88 flex flex-col items-center justify-center gap-3 p-6 anim-fade">
+                              <div className="w-full max-w-sm space-y-2">
+                                <div className="shimmer-line h-2.5 rounded-[4px] w-full" />
+                                <div className="shimmer-line h-2.5 rounded-[4px] w-4/5 shimmer-delay-1" />
+                              </div>
                               <div className="audit-spinner" />
-                              <div className="text-xs font-tabular font-semibold text-[#F3DC8B] tracking-wider uppercase">{isLoading ? `Loading ${selectedTicker} price data...` : `Loading ${timeframe} OHLCV bars...`}</div>
+                              <div className="text-xs font-tabular font-semibold tracking-wider uppercase shimmer-text-loading">{isLoading ? `Loading ${selectedTicker} price data...` : `Loading ${timeframe} OHLCV bars...`}</div>
                             </div>
                           )}
                           <TradingViewOHLCVChart bars={chartBars.length ? chartBars : (activeStock.historicalBars || [])} timeframe={timeframe} ticker={activeStock.ticker} />
@@ -9138,13 +9317,17 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-stretch">
                   {/* COL 1: Compliance Verdict + Tathir Purification */}
                   <div className="lg:col-span-5 xl:col-span-3 flex flex-col gap-5 min-w-0">
-                    <div className={`verdict-rim tile-hover border-t-2 ${activeEval.overallStatus === 'NON_COMPLIANT' ? 'border-t-[#EF4444]' : activeEval.overallStatus === 'DOUBTFUL_AUDIT_REQUIRED' ? 'border-t-[#D4AF37]' : 'border-t-[#10B981]'}`}>
+                    <div data-tilt="2.8" className={`verdict-rim tile-hover tilt-3d border-t-2 ${activeEval.overallStatus === 'NON_COMPLIANT' ? 'border-t-[#EF4444]' : activeEval.overallStatus === 'DOUBTFUL_AUDIT_REQUIRED' ? 'border-t-[#D4AF37]' : 'border-t-[#10B981]'}`}>
                       <div className="verdict-inner relative p-5 sm:p-6 space-y-5">
                         {(isLoading || (!isStockLoaded && !apiError)) && (
-                          <div className="absolute inset-0 z-20 rounded-xl bg-[#040706]/88 flex flex-col items-center justify-center gap-3 p-6 text-center anim-fade">
+                          <div className="absolute inset-0 z-20 rounded-xl bg-[#040706]/90 flex flex-col items-center justify-center gap-3 p-6 text-center anim-fade">
                             <div className="audit-spinner" />
-                            <div className="font-luxury text-lg font-bold text-[#F3DC8B]">Auditing {selectedTicker}...</div>
+                            <div className="font-luxury text-lg font-bold shimmer-text-loading">Auditing {selectedTicker}...</div>
                             <div className="text-[11px] font-tabular text-[#869D90] tracking-wider uppercase">SEC EDGAR • Alpaca • Tier 1–3</div>
+                            <div className="w-full max-w-[200px] space-y-2 pt-1">
+                              <div className="shimmer-line h-2 rounded-[4px] w-full" />
+                              <div className="shimmer-line h-2 rounded-[4px] w-3/4 mx-auto shimmer-delay-1" />
+                            </div>
                           </div>
                         )}
                         <div className="space-y-2.5">
@@ -9322,20 +9505,24 @@ HTML_PAGE = """<!DOCTYPE html>
                       </div>
                       <div className="relative">
                         {((isLoading && !isReauditing) || chartLoading) && (
-                          <div className="absolute inset-0 z-20 rounded-lg bg-[#040706]/85 flex flex-col items-center justify-center gap-2.5 anim-fade">
+                          <div className="absolute inset-0 z-20 rounded-lg bg-[#040706]/88 flex flex-col items-center justify-center gap-3 p-6 anim-fade">
+                            <div className="w-full max-w-sm space-y-2">
+                              <div className="shimmer-line h-2.5 rounded-[4px] w-full" />
+                              <div className="shimmer-line h-2.5 rounded-[4px] w-3/4 shimmer-delay-1" />
+                            </div>
                             <div className="audit-spinner" />
-                            <div className="text-xs font-tabular font-semibold text-[#F3DC8B] tracking-wider uppercase">{isLoading ? `Loading ${selectedTicker} market data...` : `Loading ${timeframe} OHLCV bars...`}</div>
+                            <div className="text-xs font-tabular font-semibold tracking-wider uppercase shimmer-text-loading">{isLoading ? `Loading ${selectedTicker} market data...` : `Loading ${timeframe} OHLCV bars...`}</div>
                           </div>
                         )}
                         <TradingViewOHLCVChart bars={chartBars.length ? chartBars : (activeStock.historicalBars || [])} timeframe={timeframe} ticker={activeStock.ticker} />
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-[#1D3B2C] font-tabular items-stretch">
-                        <div className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover"><span className="text-xs font-sans text-[#869D90] block">Prev / Open</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{activeStock.previousClose ? `$${activeStock.previousClose.toFixed(2)}` : 'N/A'} / {activeStock.open ? `$${activeStock.open.toFixed(2)}` : 'N/A'}</strong></div>
-                        <div className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover"><span className="text-xs font-sans text-[#869D90] block">Day Range</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{activeStock.dayLow && activeStock.dayHigh ? `$${activeStock.dayLow.toFixed(2)}–$${activeStock.dayHigh.toFixed(2)}` : 'N/A'}</strong></div>
-                        <div className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover"><span className="text-xs font-sans text-[#869D90] block">52W Range</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{activeStock.w52Low && activeStock.w52High ? `$${activeStock.w52Low.toFixed(2)}–$${activeStock.w52High.toFixed(2)}` : 'N/A'}</strong></div>
-                        <div className="bg-[#070D0A] border border-[#D4AF37]/48 rounded-lg p-3.5 tile-hover"><span className="text-xs font-sans text-[#D4AF37] block">36M Avg Cap</span><strong className="text-sm text-[#F3DC8B] mt-1 block">{fmtUsd(activeStock.marketCap36m)}</strong></div>
-                        <div className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover"><span className="text-xs font-sans text-[#869D90] block">Revenue</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{fmtUsd(activeStock.tier1.totalRevenueUsd)}</strong></div>
-                        <div className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover"><span className="text-xs font-sans text-[#869D90] block">Total Debt</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{fmtUsd(activeStock.tier2.totalDebtUsd)}</strong></div>
+                        <div data-tilt="5" className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover tilt-3d"><span className="text-xs font-sans text-[#869D90] block">Prev / Open</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{activeStock.previousClose ? `$${activeStock.previousClose.toFixed(2)}` : 'N/A'} / {activeStock.open ? `$${activeStock.open.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div data-tilt="5" className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover tilt-3d"><span className="text-xs font-sans text-[#869D90] block">Day Range</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{activeStock.dayLow && activeStock.dayHigh ? `$${activeStock.dayLow.toFixed(2)}–$${activeStock.dayHigh.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div data-tilt="5" className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover tilt-3d"><span className="text-xs font-sans text-[#869D90] block">52W Range</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{activeStock.w52Low && activeStock.w52High ? `$${activeStock.w52Low.toFixed(2)}–$${activeStock.w52High.toFixed(2)}` : 'N/A'}</strong></div>
+                        <div data-tilt="5" className="bg-[#070D0A] border border-[#D4AF37]/48 rounded-lg p-3.5 tile-hover tilt-3d"><span className="text-xs font-sans text-[#D4AF37] block">36M Avg Cap</span><strong className="text-sm text-[#F3DC8B] mt-1 block">{fmtUsd(activeStock.marketCap36m)}</strong></div>
+                        <div data-tilt="5" className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover tilt-3d"><span className="text-xs font-sans text-[#869D90] block">Revenue</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{fmtUsd(activeStock.tier1.totalRevenueUsd)}</strong></div>
+                        <div data-tilt="5" className="bg-[#070D0A] border border-[#1D3B2C] rounded-lg p-3.5 tile-hover tilt-3d"><span className="text-xs font-sans text-[#869D90] block">Total Debt</span><strong className="text-sm text-[#F7F2E2] mt-1 block">{fmtUsd(activeStock.tier2.totalDebtUsd)}</strong></div>
                       </div>
                     </section>
 
@@ -9357,13 +9544,13 @@ HTML_PAGE = """<!DOCTYPE html>
                           </div>
                           {(isLoading || !analystReviewsCache[cacheKey]) ? (
                             <div className="bg-[#070D0A] p-4 rounded-lg border border-[#1D3B2C] space-y-2.5">
-                              <div className="flex items-center gap-2.5 text-xs font-tabular text-[#F3DC8B]">
+                              <div className="flex items-center gap-2.5 text-xs font-tabular">
                                 <span className="audit-spinner-sm" />
-                                <span>{currentReview.summaryText}</span>
+                                <span className="shimmer-text-loading font-semibold">{currentReview.summaryText}</span>
                               </div>
                               <div className="shimmer-line h-3 rounded-[4px] w-11/12" />
-                              <div className="shimmer-line h-3 rounded-[4px] w-4/5" />
-                              <div className="shimmer-line h-3 rounded-[4px] w-2/3" />
+                              <div className="shimmer-line h-3 rounded-[4px] w-4/5 shimmer-delay-1" />
+                              <div className="shimmer-line h-3 rounded-[4px] w-2/3 shimmer-delay-2" />
                             </div>
                           ) : (
                             <p className="text-sm text-[#CBD7D0] leading-relaxed bg-[#070D0A] p-4 rounded-lg border border-[#1D3B2C]">{currentReview.summaryText}</p>
@@ -9557,25 +9744,25 @@ HTML_PAGE = """<!DOCTYPE html>
                             <span className="font-tabular text-[10px] font-bold uppercase tracking-[0.14em] text-[#FCA5A5]">LIVE</span>
                             <h4 className="font-luxury text-lg font-bold text-[#F7F2E2]">News Wire</h4>
                           </div>
-                          <div className="flex items-center gap-2 text-xs font-tabular shrink-0" onDoubleClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center gap-2.5 text-xs font-tabular shrink-0" onDoubleClick={(e) => e.stopPropagation()}>
                             {[['all', 'All'], ['rss', 'News'], ['sec', 'SEC']].map(([k, lbl]) => (
-                              <button key={k} onClick={() => setNewsFilter(k)} className={`pb-0.5 border-b transition-colors ${newsFilter === k ? 'border-[#D4AF37] text-[#F3DC8B] font-semibold' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}>{lbl}</button>
+                              <button key={k} onClick={() => setNewsFilter(k)} data-active={newsFilter === k} className={`tab-underline-item pb-1 border-b ${newsFilter === k ? 'border-transparent text-[#F3DC8B] font-semibold' : 'border-transparent text-[#869D90] hover:text-[#F7F2E2]'}`}>{lbl}</button>
                             ))}
                             <button onClick={() => setNewsAutoScroll((v) => !v)} className={`pl-1.5 border-l border-[#1D3B2C] transition-colors ${newsAutoScroll ? 'text-[#F3DC8B] font-semibold' : 'text-[#869D90]'}`} title={newsAutoScroll ? 'Pause auto-scroll' : 'Resume auto-scroll'}>{newsAutoScroll ? '❚❚' : '▶'}</button>
                           </div>
                         </div>
 
-                        <div ref={newsReelRef} className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                        <div key={`news-list-${newsFilter}`} ref={newsReelRef} className="space-y-2 max-h-72 overflow-y-auto pr-1 swap-in-up">
                           {newsLoading ? (
                             <div className="py-4 space-y-2.5">
-                              <div className="flex items-center justify-center gap-2 text-xs font-tabular text-[#F3DC8B]">
+                              <div className="flex items-center justify-center gap-2 text-xs font-tabular">
                                 <span className="audit-spinner-sm" />
-                                <span>Loading live headlines for {activeStock.ticker}...</span>
+                                <span className="shimmer-text-loading font-semibold">Loading live headlines for {activeStock.ticker}...</span>
                               </div>
                               {[0, 1, 2].map((i) => (
                                 <div key={i} className="p-3 rounded-lg bg-[#070D0A] border border-[#1D3B2C] space-y-2">
-                                  <div className="shimmer-line h-2.5 rounded-[4px] w-1/3" />
-                                  <div className="shimmer-line h-3 rounded-[4px] w-11/12" />
+                                  <div className={`shimmer-line h-2.5 rounded-[4px] w-1/3 shimmer-delay-${i}`} />
+                                  <div className={`shimmer-line h-3 rounded-[4px] w-11/12 shimmer-delay-${i}`} />
                                 </div>
                               ))}
                             </div>
