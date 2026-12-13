@@ -5,3 +5,6 @@
 __pycache__/
 .DS_Store
 gemini-code-*
+.agents/mcp_config.json
+*.db-shm
+*.db-wal

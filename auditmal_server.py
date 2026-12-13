@@ -917,7 +917,44 @@ GEOPOLITICAL_EXCLUSIONS: Dict[str, Dict[str, str]] = {
     "INTC": {"category": "OCCUPATION_SETTLEMENTS", "source": "AFSC Investigate / Who Profits", "summary": "Major semiconductor fabrication and military-linked R&D operations in contested zones.", "override": "true"},
     "DELL": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate / Who Profits", "summary": "Military server and defense data-center supply contracts.", "override": "true"},
     "IBM": {"category": "CONFLICT_SURVEILLANCE", "source": "AFSC Investigate / Who Profits", "summary": "Biometric border/population registry and defense IT contracting.", "override": "true"},
+    "ELALF": {"category": "SOVEREIGN_EXCHANGE_DOMICILE", "source": "Tier 3 Geopolitical / Exchange Screen (TASE / Flag Carrier)", "summary": "El Al Israel Airlines is listed on the Tel Aviv Stock Exchange and operates state-linked aviation/reserve airlift infrastructure flagged under AuditMAL Tier 3 geopolitical exclusion policy.", "override": "true", "mode": "ALL"},
+    "ELAL.TA": {"category": "SOVEREIGN_EXCHANGE_DOMICILE", "source": "Tier 3 Geopolitical / Exchange Screen (TASE / Flag Carrier)", "summary": "El Al Israel Airlines is listed on the Tel Aviv Stock Exchange and operates state-linked aviation/reserve airlift infrastructure flagged under AuditMAL Tier 3 geopolitical exclusion policy.", "override": "true", "mode": "ALL"},
 }
+
+_TASE_EXCHANGE_TOKENS = ("TEL AVIV", "TASE", "TLV")
+_ISRAEL_NAME_RE = re.compile(r"\bisrael\b", re.I)
+
+
+def _resolve_geopolitical_flag(
+    sym: str,
+    company_name: str = "",
+    exchange: str = "",
+    country: str = "",
+) -> Optional[Dict[str, str]]:
+    clean_sym = (sym or "").strip().upper()
+    geo_flag = GEOPOLITICAL_EXCLUSIONS.get(clean_sym)
+    if geo_flag:
+        return geo_flag
+    name_lower = (company_name or "").lower()
+    for sub_kw, parent_sym in SUBSIDIARY_PARENT_HINTS.items():
+        if sub_kw in name_lower and parent_sym in GEOPOLITICAL_EXCLUSIONS:
+            return GEOPOLITICAL_EXCLUSIONS[parent_sym]
+    ex_upper = (exchange or "").strip().upper()
+    ctry_lower = (country or "").strip().lower()
+    if (
+        clean_sym.endswith(".TA")
+        or any(tok in ex_upper for tok in _TASE_EXCHANGE_TOKENS)
+        or ctry_lower == "israel"
+        or bool(_ISRAEL_NAME_RE.search(company_name or ""))
+    ):
+        return {
+            "category": "SOVEREIGN_EXCHANGE_DOMICILE",
+            "source": "Tier 3 Geopolitical / Exchange Screen (TASE / Domicile)",
+            "summary": "Issuer is domiciled in Israel or listed on the Tel Aviv Stock Exchange (TASE) and flagged under AuditMAL Tier 3 geopolitical exclusion policy.",
+            "override": "true",
+            "mode": "ALL",
+        }
+    return None
 
 # Unified Commercial vs. Military-Specific Silicon Rule (Whitepaper v2.0):
 # General-purpose commercial chips diverted via gray markets or used in general commercial/lab compute
@@ -1922,16 +1959,17 @@ async def _check_senate_lda(clean_name: str) -> Dict[str, Any]:
     return {"checked": False, "flagged": False, "matched_entity": None}
 
 
-async def run_tier3_screen(sym: str, company_name: str, total_revenue: Optional[float]) -> Dict[str, Any]:
+async def run_tier3_screen(
+    sym: str,
+    company_name: str,
+    total_revenue: Optional[float],
+    exchange: str = "",
+    country: str = "",
+) -> Dict[str, Any]:
     name_lower = (company_name or "").lower()
     clean_name = re.sub(r"\b(inc|corp|corporation|co|ltd|llc|plc|holdings)\b\.?", "", company_name or "", flags=re.I).strip()
 
-    geo_flag = GEOPOLITICAL_EXCLUSIONS.get(sym)
-    if not geo_flag:
-        for sub_kw, parent_sym in SUBSIDIARY_PARENT_HINTS.items():
-            if sub_kw in name_lower and parent_sym in GEOPOLITICAL_EXCLUSIONS:
-                geo_flag = GEOPOLITICAL_EXCLUSIONS[parent_sym]
-                break
+    geo_flag = _resolve_geopolitical_flag(sym, company_name=company_name, exchange=exchange, country=country)
 
     sipri_match = any(kw in name_lower for kw in SIPRI_TOP_100_KEYWORDS)
 
@@ -3812,7 +3850,13 @@ async def _audit_stock_impl(sym: str, refresh: bool, skip_chart: bool):
 
         sec_data, tier3_data = await asyncio.gather(
             tb.fetch_sec_xbrl_fallback(cik) if need_sec else _empty_dict(),
-            run_tier3_screen(sym, prelim_name, total_revenue),
+            run_tier3_screen(
+                sym,
+                prelim_name,
+                total_revenue,
+                exchange=str(tb_row.get("exchange") or quote_data.get("exchange") or ""),
+                country=str(quote_data.get("country") or ""),
+            ),
         )
 
         operating_leases_excluded = 0.0
@@ -3936,6 +3980,25 @@ async def _audit_stock_impl(sym: str, refresh: bool, skip_chart: bool):
 
     if not audit_data.get("ethics_borderline_reason") and sym in ETHICS_BORDERLINE_ADVISORIES:
         audit_data["ethics_borderline_reason"] = ETHICS_BORDERLINE_ADVISORIES[sym]
+    if not audit_data.get("geopolitical_flag"):
+        resolved_geo = _resolve_geopolitical_flag(
+            sym,
+            company_name=str(audit_data.get("company_name") or quote_data.get("company_name") or ""),
+            exchange=str(audit_data.get("exchange") or quote_data.get("exchange") or ""),
+            country=str(audit_data.get("country") or quote_data.get("country") or ""),
+        )
+        if resolved_geo:
+            audit_data["geopolitical_flag"] = resolved_geo
+            svcs = list(audit_data.get("prohibited_services") or [])
+            if not any(s.get("tier") == "Tier 3" and s.get("severity") == "HARD_FAIL" for s in svcs):
+                svcs.append({
+                    "category": "Conflict-Zone Surveillance / Geopolitical Exclusion",
+                    "severity": "HARD_FAIL",
+                    "tier": "Tier 3",
+                    "rule": "Rule 3.1b / Geopolitical",
+                    "detail": f"{resolved_geo.get('source', 'Geopolitical Screen')}: {resolved_geo.get('summary', '')}",
+                })
+                audit_data["prohibited_services"] = svcs
 
     return {
         **audit_data,
@@ -4190,7 +4253,12 @@ def _build_ai_stock_context(auth_stock: Dict[str, Any], sym: str, policy_mode: s
     'no violation found' (None) for missing data."""
     stock = auth_stock if isinstance(auth_stock, dict) else {}
     snap = _evaluate_holding_snapshot(stock, policy_mode=policy_mode) if stock else {}
-    geo_flag = stock.get("geopolitical_flag") if isinstance(stock.get("geopolitical_flag"), dict) else None
+    geo_flag = stock.get("geopolitical_flag") if isinstance(stock.get("geopolitical_flag"), dict) else _resolve_geopolitical_flag(
+        sym,
+        company_name=str(stock.get("company_name") or stock.get("name") or ""),
+        exchange=str(stock.get("exchange") or ""),
+        country=str(stock.get("country") or ""),
+    )
     geo_summary = str((geo_flag or {}).get("summary") or stock.get("geopolitical_reason") or "").strip()[:320]
     geo_strict_only = bool(geo_flag and str(geo_flag.get("mode") or "ALL").upper() == "STRICT")
 
@@ -4638,7 +4706,12 @@ def _evaluate_holding_snapshot(stock: Dict[str, Any], policy_mode: str = "STRICT
         or t1_registry_hard_fail
     )
 
-    geo_flag = stock.get("geopolitical_flag")
+    geo_flag = stock.get("geopolitical_flag") or _resolve_geopolitical_flag(
+        str(stock.get("ticker") or ""),
+        company_name=str(stock.get("company_name") or stock.get("name") or ""),
+        exchange=str(stock.get("exchange") or ""),
+        country=str(stock.get("country") or ""),
+    )
     geo_triggers = bool(geo_flag and (policy_mode == "STRICT" or geo_flag.get("mode", "ALL") != "STRICT"))
     t3_fail = bool(
         geo_triggers

@@ -533,6 +533,38 @@ def main() -> int:
             "missing N/A rendering for null t3Score in frontend",
         )
 
+        # 12. TASE / Israeli-Domiciled Geopolitical Exclusion (ELALF, .TA, TEL AVIV STOCK EXCHANGE)
+        elal_stock = {
+            "ticker": "ELALF",
+            "company_name": "El Al Israel Airlines Ltd",
+            "exchange": "TEL AVIV STOCK EXCHANGE",
+            "sector": "Industrials",
+            "industry": "Airlines",
+            "total_revenue": 2_500_000_000,
+            "interest_income": 61_750_000,
+            "market_cap_36m": 2_000_000_000,
+            "total_debt": 205_800_000,
+            "total_assets": 806_000_000,
+            "cash_and_marketable": 45_600_000,
+            "dod_ratio_pct": 0.0,
+            "sipri_match": False,
+            "kinetic_dod_usd": 0.0,
+            "pac_disbursements_4yr_usd": 0.0,
+            "lda_flag": False,
+            "geopolitical_flag": None,
+        }
+        elal_snap = auditmal_server._evaluate_holding_snapshot(elal_stock, policy_mode="STRICT")
+        elal_ctx = auditmal_server._build_ai_stock_context(elal_stock, "ELALF", policy_mode="STRICT")
+        tase_flag = auditmal_server._resolve_geopolitical_flag("NICE.TA", company_name="Nice Ltd", exchange="TASE")
+        check(
+            "ELALF and TASE-listed / Israeli-domiciled issuers fail Tier 3 geopolitical screen (NON_COMPLIANT, 0.0)",
+            elal_snap["status"] == "NON_COMPLIANT"
+            and elal_ctx["ethics_score_out_of_30"] == 0.0
+            and elal_ctx["total_score"] == 0.0
+            and bool(tase_flag and tase_flag.get("category") == "SOVEREIGN_EXCHANGE_DOMICILE"),
+            f"snap={elal_snap}, ctx_eth={elal_ctx.get('ethics_score_out_of_30')}, tase_flag={tase_flag}",
+        )
+
         # 6. Stripe Billing & Webhooks (mocked Stripe client, real HMAC webhook signatures)
         print("\n6. Stripe Billing & Webhooks (mocked)")
         import hashlib, hmac, json, time as _time
